@@ -1,0 +1,1867 @@
+//! Rendering. Every clickable thing registers a hit region (`Cx::hit`) and
+//! every scrollable area a scroll region, so the mouse works everywhere the
+//! keyboard does.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gitrust_core::compare::Comparison;
+use gitrust_core::git_ops::CommitInfo;
+use gitrust_core::git_ops::{FileDiff, LineKind};
+use gitrust_core::github::TokenSource;
+use gitrust_core::ide;
+use gitrust_core::state::{NoRepoAction, default_path};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
+
+use crate::app::{
+    Action, App, CompareView, Focus, GhState, ListId, Modal, Screen, ScrollId, Sel, Side, Tab,
+    display_path,
+};
+use crate::input::TextInput;
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Btn {
+    Normal,
+    Primary,
+    Active,
+    Disabled,
+}
+
+struct Cx {
+    hits: Vec<(Rect, Action)>,
+    scrolls: Vec<(Rect, ScrollId)>,
+    hover: Option<Position>,
+    cursor: Option<Position>,
+}
+
+impl Cx {
+    fn hit(&mut self, r: Rect, a: Action) {
+        if r.width > 0 && r.height > 0 {
+            self.hits.push((r, a));
+        }
+    }
+    fn scroll(&mut self, r: Rect, id: ScrollId) {
+        self.scrolls.push((r, id));
+    }
+    fn hovered(&self, r: Rect) -> bool {
+        self.hover.is_some_and(|p| r.contains(p))
+    }
+
+    /// Draws ` label ` at (x, y) if it fits before `max_x`; returns width used.
+    #[allow(clippy::too_many_arguments)]
+    fn button(
+        &mut self,
+        f: &mut Frame,
+        x: u16,
+        y: u16,
+        max_x: u16,
+        label: &str,
+        action: Action,
+        kind: Btn,
+    ) -> u16 {
+        let text = format!(" {label} ");
+        let w = text.chars().count() as u16;
+        if x + w > max_x {
+            return 0;
+        }
+        let r = Rect::new(x, y, w, 1);
+        let hov = self.hovered(r) && kind != Btn::Disabled;
+        let style = match (kind, hov) {
+            (Btn::Disabled, _) => Style::default().fg(theme::TEXT_DIM).bg(theme::PANEL),
+            (Btn::Primary, false) => Style::default()
+                .fg(theme::BG)
+                .bg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+            (Btn::Primary, true) => Style::default()
+                .fg(theme::BG)
+                .bg(theme::MODIFIED)
+                .add_modifier(Modifier::BOLD),
+            (Btn::Active, _) => Style::default()
+                .fg(theme::ACCENT)
+                .bg(theme::ACCENT_DIM)
+                .add_modifier(Modifier::BOLD),
+            (Btn::Normal, false) => Style::default().fg(theme::TEXT).bg(theme::SURFACE_HI),
+            (Btn::Normal, true) => Style::default().fg(theme::ACCENT).bg(theme::ACCENT_DIM),
+        };
+        f.render_widget(Paragraph::new(Span::styled(text, style)), r);
+        if kind != Btn::Disabled {
+            self.hit(r, action);
+        }
+        w
+    }
+
+    /// Lays buttons out left to right (or right-aligned), one cell apart.
+    fn buttons(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        items: &[(&str, Action, Btn)],
+        right: bool,
+    ) -> u16 {
+        let total: u16 = items
+            .iter()
+            .map(|(l, _, _)| l.chars().count() as u16 + 3)
+            .sum();
+        let mut x = if right {
+            area.x + area.width.saturating_sub(total)
+        } else {
+            area.x
+        };
+        let max_x = area.x + area.width;
+        for (label, action, kind) in items {
+            let w = self.button(f, x, area.y, max_x, label, action.clone(), *kind);
+            if w == 0 {
+                break;
+            }
+            x += w + 1;
+        }
+        x
+    }
+}
+
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '·' } else { c })
+        .collect()
+}
+
+fn ago(t: i64) -> String {
+    if t <= 0 {
+        return "never".into();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(t);
+    let s = (now - t).max(0);
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86_400 => format!("{}h ago", s / 3600),
+        86_400..2_592_000 => format!("{}d ago", s / 86_400),
+        2_592_000..31_536_000 => format!("{}mo ago", s / 2_592_000),
+        _ => format!("{}y ago", s / 31_536_000),
+    }
+}
+
+fn pane(title: impl Into<Line<'static>>, focused: bool) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if focused {
+            theme::ACCENT
+        } else {
+            theme::BORDER
+        }))
+        .title(title)
+        .style(Style::default().bg(theme::PANEL).fg(theme::TEXT))
+}
+
+fn truncate(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n <= w {
+        s.to_string()
+    } else if w <= 1 {
+        "…".chars().take(w).collect()
+    } else {
+        // Keep the end of paths: the file name matters most.
+        let tail: String = s.chars().skip(n - (w - 1)).collect();
+        format!("…{tail}")
+    }
+}
+
+/// Renders a selectable list; returns the (row rect, item index) pairs
+/// drawn so callers can add finer hit regions (e.g. checkboxes).
+fn list(
+    f: &mut Frame,
+    cx: &mut Cx,
+    area: Rect,
+    rows: Vec<Line<'static>>,
+    sel: &mut Sel,
+    id: ListId,
+    active: bool,
+) -> Vec<(Rect, usize)> {
+    let h = area.height as usize;
+    let len = rows.len();
+    if h == 0 {
+        return Vec::new();
+    }
+    if sel.follow {
+        if sel.selected < sel.offset {
+            sel.offset = sel.selected;
+        } else if sel.selected >= sel.offset + h {
+            sel.offset = sel.selected + 1 - h;
+        }
+        sel.follow = false;
+    }
+    sel.offset = sel.offset.min(len.saturating_sub(h));
+    cx.scroll(area, ScrollId::List(id));
+    let mut out = Vec::new();
+    for (row, (i, line)) in rows
+        .into_iter()
+        .enumerate()
+        .skip(sel.offset)
+        .take(h)
+        .enumerate()
+    {
+        let r = Rect::new(area.x, area.y + row as u16, area.width, 1);
+        let mut style = Style::default();
+        if i == sel.selected {
+            style = if active {
+                Style::default()
+                    .bg(theme::SURFACE_HI)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().bg(theme::SURFACE)
+            };
+        } else if cx.hovered(r) {
+            style = Style::default().bg(theme::SURFACE);
+        }
+        f.render_widget(Paragraph::new(line).style(style), r);
+        cx.hit(r, Action::Select(id, i));
+        out.push((r, i));
+    }
+    if len > h {
+        let mut sb = ScrollbarState::new(len.saturating_sub(h)).position(sel.offset);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme::ACCENT_DIM))
+                .track_style(Style::default().fg(theme::SURFACE)),
+            area,
+            &mut sb,
+        );
+    }
+    out
+}
+
+fn diff_view(
+    f: &mut Frame,
+    cx: &mut Cx,
+    area: Rect,
+    diff: Option<&Result<FileDiff, String>>,
+    scroll: &mut usize,
+    id: ScrollId,
+    empty: &str,
+) -> usize {
+    let title = match diff {
+        Some(Ok(d)) => format!(" {} ", clean(&d.path)),
+        _ => " Diff ".into(),
+    };
+    let block = pane(Line::styled(title, theme::accent()), false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    cx.scroll(inner, id);
+    let msg = |f: &mut Frame, m: &str, s: Style| {
+        f.render_widget(Paragraph::new(Line::styled(m.to_string(), s)), inner);
+    };
+    let Some(diff) = diff else {
+        msg(f, empty, theme::dim());
+        return inner.height as usize;
+    };
+    let d = match diff {
+        Ok(d) => d,
+        Err(e) => {
+            msg(f, &format!("Could not load diff: {e}"), theme::error());
+            return inner.height as usize;
+        }
+    };
+    if d.binary {
+        msg(f, "Binary file changed", theme::dim());
+        return inner.height as usize;
+    }
+    let h = inner.height as usize;
+    *scroll = (*scroll).min(d.lines.len().saturating_sub(1));
+    let mut lines = Vec::with_capacity(h);
+    for l in d.lines.iter().skip(*scroll).take(h) {
+        let num = |n: Option<u32>| {
+            n.map(|n| format!("{n:>5}"))
+                .unwrap_or_else(|| "     ".into())
+        };
+        let (sign, style) = match l.kind {
+            LineKind::Added => ("+", Style::default().fg(theme::ADDED).bg(theme::ADDED_BG)),
+            LineKind::Removed => (
+                "-",
+                Style::default().fg(theme::REMOVED).bg(theme::REMOVED_BG),
+            ),
+            LineKind::Hunk => (" ", Style::default().fg(theme::RENAMED).bg(theme::HUNK_BG)),
+            LineKind::Meta => (" ", theme::dim()),
+            LineKind::Context => (" ", Style::default().fg(theme::TEXT)),
+        };
+        let gutter = if l.kind == LineKind::Hunk {
+            "           ".to_string()
+        } else {
+            format!("{} {}", num(l.old_no), num(l.new_no))
+        };
+        let mut text = format!("{sign} {}", clean(&l.text));
+        // Pad so the background colour spans the whole row.
+        let width = inner.width.saturating_sub(12) as usize;
+        let n = text.chars().count();
+        if n < width {
+            text.push_str(&" ".repeat(width - n));
+        }
+        lines.push(Line::from(vec![
+            Span::styled(gutter, theme::dim()),
+            Span::raw(" "),
+            Span::styled(text, style),
+        ]));
+    }
+    if d.truncated && *scroll + h >= d.lines.len() {
+        lines.push(Line::styled("… diff truncated", theme::dim()));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    if d.lines.len() > h {
+        let mut sb = ScrollbarState::new(d.lines.len().saturating_sub(h)).position(*scroll);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme::ACCENT))
+                .track_style(Style::default().fg(theme::SURFACE)),
+            area,
+            &mut sb,
+        );
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn input_field(
+    f: &mut Frame,
+    cx: &mut Cx,
+    area: Rect,
+    input: &TextInput,
+    placeholder: &str,
+    focused: bool,
+    masked: bool,
+    action: Option<Action>,
+) {
+    let w = area.width as usize;
+    let style = Style::default()
+        .bg(if focused {
+            theme::SURFACE_HI
+        } else {
+            theme::SURFACE
+        })
+        .fg(theme::TEXT);
+    if input.value.is_empty() && !focused {
+        f.render_widget(
+            Paragraph::new(Span::styled(placeholder.to_string(), theme::dim())).style(style),
+            area,
+        );
+    } else {
+        let (shown, cur) = input.view(w.saturating_sub(1));
+        let shown = if masked {
+            "•".repeat(shown.chars().count())
+        } else {
+            shown
+        };
+        let line = if input.value.is_empty() {
+            Line::styled(placeholder.to_string(), theme::dim())
+        } else {
+            Line::raw(shown)
+        };
+        f.render_widget(Paragraph::new(line).style(style), area);
+        if focused {
+            cx.cursor = Some(Position::new(area.x + cur as u16, area.y));
+        }
+    }
+    if let Some(a) = action {
+        cx.hit(area, a);
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let mut cx = Cx {
+        hits: Vec::new(),
+        scrolls: Vec::new(),
+        hover: app.hover,
+        cursor: None,
+    };
+    let area = f.area();
+    f.render_widget(Block::default().style(theme::base()), area);
+    let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    match app.screen {
+        Screen::Repos => draw_repos(f, &mut cx, main, app),
+        Screen::Repo => draw_repo(f, &mut cx, main, app),
+    }
+    draw_status(f, &mut cx, status, app);
+    if app.modal.is_some() {
+        // A modal captures the mouse: nothing behind it is clickable.
+        cx.hits.clear();
+        cx.scrolls.clear();
+        cx.cursor = None;
+        draw_modal(f, &mut cx, area, app);
+    }
+    if let Some(p) = cx.cursor {
+        f.set_cursor_position(p);
+    }
+    app.hits = cx.hits;
+    app.scrolls = cx.scrolls;
+}
+
+fn draw_status(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme::PANEL)),
+        area,
+    );
+    let hints = match (app.screen, app.focus) {
+        (_, Focus::Commit) => " Enter commit · Esc cancel ",
+        (_, Focus::RepoFilter) => " type to filter · Enter open · Esc clear ",
+        (Screen::Repos, _) => " Enter open · / filter · , settings · ? help · q quit ",
+        (Screen::Repo, _) => " 1-4 tabs · r refresh · e open in IDE · b repos · ? help · q quit ",
+    };
+    let hint_w = hints.chars().count() as u16;
+    let left_w = area.width.saturating_sub(hint_w + 1);
+    let left = if let Some(p) = &app.progress {
+        Line::from(vec![
+            Span::styled(" ⟳ ", theme::accent()),
+            Span::styled(clean(p), theme::accent()),
+        ])
+    } else if let Some((m, err, _)) = &app.status {
+        Line::styled(
+            format!(" {}", clean(m)),
+            if *err {
+                theme::error()
+            } else {
+                Style::default().fg(theme::ADDED)
+            },
+        )
+    } else {
+        Line::raw("")
+    };
+    f.render_widget(Paragraph::new(left), Rect::new(area.x, area.y, left_w, 1));
+    if area.width > hint_w {
+        let r = Rect::new(area.x + area.width - hint_w, area.y, hint_w, 1);
+        f.render_widget(Paragraph::new(Span::styled(hints, theme::dim())), r);
+        cx.hit(r, Action::Help);
+    }
+}
+
+// ------------------------------------------------------------------- repos
+
+fn draw_repos(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
+    let [header, filter, body] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme::PANEL)),
+        header,
+    );
+    let title = Line::from(vec![
+        Span::styled(" ◆ gitrust ", theme::accent().add_modifier(Modifier::BOLD)),
+        Span::styled("Repositories", theme::bold()),
+    ]);
+    f.render_widget(Paragraph::new(title), header);
+    let has = !app.filtered_repos().is_empty();
+    let en = |b: bool| if b { Btn::Normal } else { Btn::Disabled };
+    let mut items = vec![
+        (
+            "Open",
+            Action::OpenSelectedRepo,
+            if has { Btn::Primary } else { Btn::Disabled },
+        ),
+        ("Add…", Action::AddRepo, Btn::Normal),
+        ("Import folder…", Action::ScanFolder, Btn::Normal),
+        ("Clone URL…", Action::CloneUrl, Btn::Normal),
+        ("Clone from GitHub…", Action::CloneGithub, Btn::Normal),
+        ("IDE", Action::OpenIdeRepo, en(has)),
+        ("Remove", Action::RemoveRepo, en(has)),
+        ("Settings", Action::Settings, Btn::Normal),
+        ("?", Action::Help, Btn::Normal),
+        ("Quit", Action::Quit, Btn::Normal),
+    ];
+    if app.repo.is_some() {
+        items.insert(0, ("◂ Back to repo", Action::BackToRepo, Btn::Normal));
+    }
+    let bx = header.x + 24;
+    cx.buttons(
+        f,
+        Rect {
+            x: bx,
+            width: header.width.saturating_sub(24),
+            ..header
+        },
+        &items,
+        true,
+    );
+
+    // Filter row
+    let label = " Filter ";
+    f.render_widget(
+        Paragraph::new(Span::styled(label, theme::dim())),
+        Rect { width: 8, ..filter },
+    );
+    let field = Rect {
+        x: filter.x + 8,
+        width: filter.width.saturating_sub(9).min(60),
+        ..filter
+    };
+    input_field(
+        f,
+        cx,
+        field,
+        &app.repo_filter,
+        "click or press / to filter",
+        app.focus == Focus::RepoFilter,
+        false,
+        Some(Action::FocusRepoFilter),
+    );
+
+    let repos = app.filtered_repos();
+    let block = pane(
+        Line::from(vec![Span::styled(
+            format!(" {} repositories ", repos.len()),
+            theme::accent(),
+        )]),
+        true,
+    );
+    let inner = block.inner(body);
+    f.render_widget(block, body);
+    if app.state.repos.is_empty() {
+        let lines = vec![
+            Line::raw(""),
+            Line::styled("  No repositories yet.", theme::bold()),
+            Line::raw(""),
+            Line::styled(
+                "  Add one you already have, import a whole folder of repos,",
+                theme::dim(),
+            ),
+            Line::styled(
+                "  or clone one from a URL or your GitHub account.",
+                theme::dim(),
+            ),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+        let y = inner.y + 6;
+        if y < inner.y + inner.height {
+            cx.buttons(
+                f,
+                Rect::new(inner.x + 2, y, inner.width.saturating_sub(2), 1),
+                &[
+                    ("Add existing…", Action::AddRepo, Btn::Primary),
+                    ("Import folder…", Action::ScanFolder, Btn::Normal),
+                    ("Clone URL…", Action::CloneUrl, Btn::Normal),
+                    ("Clone from GitHub…", Action::CloneGithub, Btn::Normal),
+                ],
+                false,
+            );
+        }
+        return;
+    }
+    let current = app.repo.clone();
+    let name_w = repos
+        .iter()
+        .map(|r| r.name().chars().count())
+        .max()
+        .unwrap_or(10)
+        .clamp(10, 32);
+    let rows: Vec<Line> = repos
+        .iter()
+        .map(|r| {
+            let missing = !r.path.exists();
+            let is_cur = current.as_deref() == Some(r.path.as_path());
+            let marker = if is_cur { "● " } else { "  " };
+            let path = display_path(&r.path);
+            let path_w = (inner.width as usize).saturating_sub(name_w + 18);
+            Line::from(vec![
+                Span::styled(marker, theme::accent()),
+                Span::styled(
+                    format!("{:<name_w$}", truncate(&r.name(), name_w)),
+                    if missing {
+                        theme::error()
+                    } else {
+                        theme::bold()
+                    },
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("{:<path_w$}", truncate(&path, path_w)),
+                    theme::dim(),
+                ),
+                Span::styled(
+                    format!(
+                        "{:>12}",
+                        if missing {
+                            "missing".into()
+                        } else {
+                            ago(r.last_opened)
+                        }
+                    ),
+                    theme::dim(),
+                ),
+            ])
+        })
+        .collect();
+    let mut sel = app.repos_sel;
+    list(f, cx, inner, rows, &mut sel, ListId::Repos, true);
+    app.repos_sel = sel;
+}
+
+// -------------------------------------------------------------------- repo
+
+fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
+    let [header, tabs, body] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme::PANEL)),
+        header,
+    );
+
+    let name = app
+        .repo
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut spans = vec![
+        Span::styled(" ◆ ", theme::accent().add_modifier(Modifier::BOLD)),
+        Span::styled(name, theme::bold()),
+    ];
+    let (mut ahead, mut behind, mut has_remote) = (0, 0, false);
+    if let Some(s) = &app.snapshot {
+        spans.push(Span::styled(
+            format!("  ⎇ {}", clean(&s.head_desc)),
+            theme::accent(),
+        ));
+        if s.upstream.is_some() {
+            spans.push(Span::styled(
+                format!(" ↑{} ↓{}", s.ahead, s.behind),
+                theme::dim(),
+            ));
+        }
+        if let Some(n) = &s.state_note {
+            spans.push(Span::styled(
+                format!("  {n}"),
+                Style::default().fg(theme::CONFLICT),
+            ));
+        }
+        (ahead, behind, has_remote) = (s.ahead, s.behind, s.has_remote);
+    }
+    let left_w: u16 = spans.iter().map(|s| s.content.chars().count() as u16).sum();
+    f.render_widget(Paragraph::new(Line::from(spans)), header);
+    let net = |primary: bool| match (has_remote, app.busy.is_some(), primary) {
+        (false, _, _) | (_, true, _) => Btn::Disabled,
+        (_, _, true) => Btn::Primary,
+        _ => Btn::Normal,
+    };
+    let pull_label = if behind > 0 {
+        format!("Pull ↓{behind}")
+    } else {
+        "Pull".into()
+    };
+    let push_label = if ahead > 0 {
+        format!("Push ↑{ahead}")
+    } else {
+        "Push".into()
+    };
+    let items = [
+        ("Repos", Action::GoRepos, Btn::Normal),
+        ("Refresh", Action::Refresh, Btn::Normal),
+        ("Fetch", Action::Fetch, net(false)),
+        (pull_label.as_str(), Action::Pull, net(behind > 0)),
+        (push_label.as_str(), Action::Push, net(ahead > 0)),
+        ("Open in IDE", Action::OpenIdeRepo, Btn::Normal),
+        ("?", Action::Help, Btn::Normal),
+    ];
+    let bx = header.x + left_w + 2;
+    cx.buttons(
+        f,
+        Rect {
+            x: bx,
+            width: header.width.saturating_sub(left_w + 2),
+            ..header
+        },
+        &items,
+        true,
+    );
+
+    // Tabs
+    let mut x = tabs.x + 1;
+    for t in Tab::ALL {
+        let count = match (t, &app.snapshot) {
+            (Tab::Changes, Some(s)) => format!(" ({})", s.changes.len()),
+            (Tab::Branches, Some(s)) => format!(" ({})", s.branches.len()),
+            _ => String::new(),
+        };
+        let label = format!(" {}{count} ", t.label());
+        let w = label.chars().count() as u16;
+        if x + w > tabs.x + tabs.width {
+            break;
+        }
+        let r = Rect::new(x, tabs.y, w, 1);
+        let style = if app.tab == t {
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else if cx.hovered(r) {
+            Style::default().fg(theme::TEXT).bg(theme::SURFACE)
+        } else {
+            theme::dim()
+        };
+        f.render_widget(Paragraph::new(Span::styled(label, style)), r);
+        cx.hit(r, Action::SetTab(t));
+        x += w + 1;
+    }
+
+    if let Some(e) = &app.snapshot_error {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" Could not read repository: {e}"),
+                theme::error(),
+            )),
+            body,
+        );
+        return;
+    }
+    match app.tab {
+        Tab::Changes => draw_changes(f, cx, body, app),
+        Tab::Branches => draw_branches(f, cx, body, app),
+        Tab::Compare => draw_compare(f, cx, body, app),
+        Tab::History => draw_history(f, cx, body, app),
+    }
+}
+
+fn split_lr(area: Rect) -> [Rect; 2] {
+    let left = (area.width * 36 / 100).clamp(28.min(area.width), 60);
+    Layout::horizontal([Constraint::Length(left), Constraint::Min(1)]).areas(area)
+}
+
+fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
+    let [left, right] = split_lr(area);
+    let [files_area, commit_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).areas(left);
+
+    let changes = app
+        .snapshot
+        .as_ref()
+        .map(|s| s.changes.clone())
+        .unwrap_or_default();
+    let included = changes
+        .iter()
+        .filter(|c| !app.excluded.contains(&c.path))
+        .count();
+    let block = pane(
+        Line::styled(" Changes ", theme::accent()),
+        app.focus == Focus::None,
+    );
+    let inner = block.inner(files_area);
+    f.render_widget(block, files_area);
+    if inner.height == 0 {
+        return;
+    }
+    let [head, rows_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let all = if included == changes.len() && !changes.is_empty() {
+        "[x]"
+    } else if included == 0 {
+        "[ ]"
+    } else {
+        "[-]"
+    };
+    let head_line = Line::from(vec![
+        Span::styled(format!("{all} "), theme::accent()),
+        Span::styled(
+            format!("{included} of {} files will be committed", changes.len()),
+            theme::dim(),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(head_line), head);
+    cx.hit(Rect { width: 4, ..head }, Action::ToggleAll);
+
+    if changes.is_empty() {
+        let msg = if app.snapshot.is_none() {
+            "Loading…"
+        } else {
+            "No local changes"
+        };
+        f.render_widget(Paragraph::new(Line::styled(msg, theme::dim())), rows_area);
+    } else {
+        let w = rows_area.width as usize;
+        let rows: Vec<Line> = changes
+            .iter()
+            .map(|c| {
+                let checked = !app.excluded.contains(&c.path);
+                Line::from(vec![
+                    Span::styled(
+                        if checked { "[x] " } else { "[ ] " },
+                        if checked {
+                            theme::accent()
+                        } else {
+                            theme::dim()
+                        },
+                    ),
+                    Span::styled(
+                        format!("{} ", c.kind.letter()),
+                        Style::default()
+                            .fg(theme::kind_color(c.kind))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(truncate(&clean(&c.path), w.saturating_sub(7))),
+                ])
+            })
+            .collect();
+        let mut sel = app.files_sel;
+        let drawn = list(f, cx, rows_area, rows, &mut sel, ListId::Files, true);
+        app.files_sel = sel;
+        for (r, i) in drawn {
+            cx.hit(Rect { width: 4, ..r }, Action::ToggleFile(i));
+        }
+    }
+
+    // Commit box
+    let branch = app
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.head_branch.clone())
+        .unwrap_or_else(|| "HEAD".into());
+    let focused = app.focus == Focus::Commit;
+    let block = pane(
+        Line::styled(format!(" Commit to {} ", clean(&branch)), theme::accent()),
+        focused,
+    );
+    let inner = block.inner(commit_area);
+    f.render_widget(block, commit_area);
+    if inner.height >= 2 {
+        let field = Rect { height: 1, ..inner };
+        input_field(
+            f,
+            cx,
+            field,
+            &app.commit_msg,
+            "Summary (click or press c)",
+            focused,
+            false,
+            Some(Action::FocusCommit),
+        );
+        let label = format!(
+            "Commit {included} file{}",
+            if included == 1 { "" } else { "s" }
+        );
+        let kind = if included > 0 && !app.commit_msg.value.trim().is_empty() && app.busy.is_none()
+        {
+            Btn::Primary
+        } else {
+            Btn::Normal
+        };
+        cx.buttons(
+            f,
+            Rect {
+                y: inner.y + 1,
+                height: 1,
+                ..inner
+            },
+            &[
+                (label.as_str(), Action::Commit, kind),
+                ("Open file in IDE", Action::OpenIdeSelected, Btn::Normal),
+            ],
+            false,
+        );
+    }
+
+    let h = diff_view(
+        f,
+        cx,
+        right,
+        app.diff.as_ref(),
+        &mut app.diff_scroll,
+        ScrollId::Diff,
+        "Select a file to see its diff",
+    );
+    app.diff_height = h;
+}
+
+fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
+    let [left, right] = split_lr(area);
+    let branches = app
+        .snapshot
+        .as_ref()
+        .map(|s| s.branches.clone())
+        .unwrap_or_default();
+    let block = pane(Line::styled(" Branches ", theme::accent()), true);
+    let inner = block.inner(left);
+    f.render_widget(block, left);
+    let w = inner.width as usize;
+    let rows: Vec<Line> = branches
+        .iter()
+        .map(|b| {
+            let style = if b.is_head {
+                theme::accent().add_modifier(Modifier::BOLD)
+            } else if b.is_remote {
+                theme::dim()
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(if b.is_head { "● " } else { "  " }, theme::accent()),
+                Span::styled(truncate(&clean(&b.name), w.saturating_sub(3)), style),
+            ])
+        })
+        .collect();
+    let mut sel = app.branches_sel;
+    list(f, cx, inner, rows, &mut sel, ListId::Branches, true);
+    app.branches_sel = sel;
+
+    let block = pane(Line::styled(" Branch ", theme::accent()), false);
+    let inner = block.inner(right);
+    f.render_widget(block, right);
+    let Some(b) = branches.get(app.branches_sel.selected) else {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                "No branches yet (make a first commit)",
+                theme::dim(),
+            )),
+            inner,
+        );
+        return;
+    };
+    let mut lines = vec![
+        Line::styled(clean(&b.name), theme::bold().fg(theme::ACCENT)),
+        Line::styled(
+            if b.is_remote {
+                "Remote-tracking branch"
+            } else {
+                "Local branch"
+            },
+            theme::dim(),
+        ),
+    ];
+    if let Some(u) = &b.upstream {
+        lines.push(Line::styled(format!("Tracks {u}"), theme::dim()));
+    }
+    if b.is_head {
+        lines.push(Line::styled("Checked out", theme::accent()));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    let y = inner.y + 5;
+    if y < inner.y + inner.height {
+        let checkout = if b.is_head || app.busy.is_some() {
+            Btn::Disabled
+        } else {
+            Btn::Primary
+        };
+        cx.buttons(
+            f,
+            Rect::new(inner.x, y, inner.width, 1),
+            &[
+                (
+                    if b.is_remote {
+                        "Check out as local"
+                    } else {
+                        "Check out"
+                    },
+                    Action::CheckoutSelected,
+                    checkout,
+                ),
+                (
+                    "Compare with current",
+                    Action::CompareSelected,
+                    if b.is_head {
+                        Btn::Disabled
+                    } else {
+                        Btn::Normal
+                    },
+                ),
+                ("New branch…", Action::NewBranch, Btn::Normal),
+            ],
+            false,
+        );
+    }
+    let y = y + 2;
+    if y < inner.y + inner.height {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                "Double-click a branch to check it out.",
+                theme::dim(),
+            )),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+}
+
+fn commit_rows(commits: &[CommitInfo], width: usize) -> Vec<Line<'static>> {
+    commits
+        .iter()
+        .map(|c| {
+            let author_w = 16;
+            let when_w = 9;
+            let sum_w = width.saturating_sub(8 + author_w + when_w + 3);
+            let summary: String = clean(&c.summary).chars().take(sum_w).collect();
+            Line::from(vec![
+                Span::styled(format!("{} ", &c.id[..7.min(c.id.len())]), theme::accent()),
+                Span::raw(format!("{summary:<sum_w$} ")),
+                Span::styled(
+                    format!("{:<author_w$} ", truncate(&clean(&c.author), author_w)),
+                    theme::dim(),
+                ),
+                Span::styled(format!("{:>when_w$}", ago(c.time)), theme::dim()),
+            ])
+        })
+        .collect()
+}
+
+fn stat_bar(add: usize, del: usize, width: usize) -> Vec<Span<'static>> {
+    let total = add + del;
+    if total == 0 || width == 0 {
+        return vec![Span::raw(" ".repeat(width))];
+    }
+    let scale = |n: usize| {
+        if total <= width {
+            n
+        } else {
+            (n * width).div_ceil(total)
+        }
+    };
+    let a = scale(add).min(width);
+    let d = scale(del).min(width - a);
+    vec![
+        Span::styled("■".repeat(a), Style::default().fg(theme::ADDED)),
+        Span::styled("■".repeat(d), Style::default().fg(theme::REMOVED)),
+        Span::styled(
+            "·".repeat(width - a - d),
+            Style::default().fg(theme::SURFACE_HI),
+        ),
+    ]
+}
+
+fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
+    let [bar, sub, body] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    let base = app.cmp_base.clone().unwrap_or_else(|| "choose…".into());
+    let head = app.cmp_head.clone().unwrap_or_else(|| "choose…".into());
+    let mut x = bar.x + 1;
+    let max = bar.x + bar.width;
+    f.render_widget(
+        Paragraph::new(Span::styled(" base", theme::dim())),
+        Rect::new(x, bar.y, 5, 1),
+    );
+    x += 6;
+    x += cx.button(
+        f,
+        x,
+        bar.y,
+        max,
+        &format!("{} ▾", clean(&base)),
+        Action::PickSide(Side::Base),
+        Btn::Normal,
+    ) + 1;
+    x += cx.button(f, x, bar.y, max, "⇄", Action::SwapSides, Btn::Normal) + 1;
+    if x + 8 < max {
+        f.render_widget(
+            Paragraph::new(Span::styled("compare", theme::dim())),
+            Rect::new(x, bar.y, 7, 1),
+        );
+    }
+    x += 8;
+    x += cx.button(
+        f,
+        x,
+        bar.y,
+        max,
+        &format!("{} ▾", clean(&head)),
+        Action::PickSide(Side::Head),
+        Btn::Normal,
+    ) + 2;
+
+    let summary: Vec<Span> = match &app.comparison {
+        _ if app.cmp_loading => vec![Span::styled("comparing…", theme::accent())],
+        Some(Ok(c)) => vec![
+            Span::styled(
+                format!(
+                    "↑{}{} ahead ",
+                    c.ahead.len(),
+                    if c.ahead_truncated { "+" } else { "" }
+                ),
+                Style::default().fg(theme::ADDED),
+            ),
+            Span::styled(
+                format!(
+                    "↓{}{} behind",
+                    c.behind.len(),
+                    if c.behind_truncated { "+" } else { "" }
+                ),
+                Style::default().fg(theme::REMOVED),
+            ),
+            Span::styled(format!("  ·  {} files  ", c.files.len()), theme::dim()),
+            Span::styled(
+                format!("+{}", c.additions),
+                Style::default().fg(theme::ADDED),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("−{}", c.deletions),
+                Style::default().fg(theme::REMOVED),
+            ),
+        ],
+        _ => vec![],
+    };
+    if x < max {
+        f.render_widget(
+            Paragraph::new(Line::from(summary)),
+            Rect::new(x, bar.y, max - x, 1),
+        );
+    }
+
+    let (nf, na, nb) = match &app.comparison {
+        Some(Ok(c)) => (c.files.len(), c.ahead.len(), c.behind.len()),
+        _ => (0, 0, 0),
+    };
+    let fl = format!("Files ({nf})");
+    let cl = format!("Commits (↑{na} ↓{nb})");
+    let view_btn = |v| {
+        if app.cmp_view == v {
+            Btn::Active
+        } else {
+            Btn::Normal
+        }
+    };
+    cx.buttons(
+        f,
+        Rect {
+            x: sub.x + 1,
+            width: sub.width.saturating_sub(1),
+            ..sub
+        },
+        &[
+            (
+                fl.as_str(),
+                Action::SetCompareView(CompareView::Files),
+                view_btn(CompareView::Files),
+            ),
+            (
+                cl.as_str(),
+                Action::SetCompareView(CompareView::Commits),
+                view_btn(CompareView::Commits),
+            ),
+            ("Open file in IDE", Action::OpenIdeSelected, Btn::Normal),
+        ],
+        false,
+    );
+
+    let cmp: Option<Comparison> = match &app.comparison {
+        Some(Ok(c)) => Some(c.clone()),
+        Some(Err(e)) => {
+            f.render_widget(
+                Paragraph::new(Line::styled(format!(" {}", clean(e)), theme::error())),
+                body,
+            );
+            return;
+        }
+        None => None,
+    };
+    let Some(cmp) = cmp else {
+        let msg = if app.cmp_base.is_none() || app.cmp_head.is_none() {
+            " Pick a base and a compare branch above."
+        } else {
+            " Loading comparison…"
+        };
+        f.render_widget(Paragraph::new(Line::styled(msg, theme::dim())), body);
+        return;
+    };
+
+    match app.cmp_view {
+        CompareView::Files => {
+            let [left, right] = split_lr(body);
+            let block = pane(Line::styled(" Changed files ", theme::accent()), true);
+            let inner = block.inner(left);
+            f.render_widget(block, left);
+            if cmp.files.is_empty() {
+                f.render_widget(
+                    Paragraph::new(Line::styled("No file differences", theme::dim())),
+                    inner,
+                );
+            } else {
+                let w = inner.width as usize;
+                let max_change = cmp
+                    .files
+                    .iter()
+                    .map(|s| s.additions + s.deletions)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let rows: Vec<Line> = cmp
+                    .files
+                    .iter()
+                    .map(|s| {
+                        let counts = if s.binary {
+                            "   bin".to_string()
+                        } else {
+                            format!("+{} −{}", s.additions, s.deletions)
+                        };
+                        let bar_w = 6usize;
+                        let path_w = w.saturating_sub(3 + counts.chars().count() + bar_w + 3);
+                        let path = match &s.old_path {
+                            Some(o) => format!("{} → {}", o, s.path),
+                            None => s.path.clone(),
+                        };
+                        let mut spans = vec![
+                            Span::styled(
+                                format!("{} ", s.kind.letter()),
+                                Style::default()
+                                    .fg(theme::kind_color(s.kind))
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(format!("{:<path_w$} ", truncate(&clean(&path), path_w))),
+                            Span::styled(counts, theme::dim()),
+                            Span::raw(" "),
+                        ];
+                        // Bars are relative to the biggest file so hot spots stand out.
+                        let scaled = ((s.additions + s.deletions) * bar_w).div_ceil(max_change);
+                        let total = (s.additions + s.deletions).max(1);
+                        let a = (s.additions * scaled).div_ceil(total).min(scaled);
+                        spans.extend(stat_bar(a, scaled - a, bar_w));
+                        Line::from(spans)
+                    })
+                    .collect();
+                let mut sel = app.cmp_files_sel;
+                list(f, cx, inner, rows, &mut sel, ListId::CompareFiles, true);
+                app.cmp_files_sel = sel;
+            }
+            let h = diff_view(
+                f,
+                cx,
+                right,
+                app.cmp_diff.as_ref(),
+                &mut app.cmp_diff_scroll,
+                ScrollId::CompareDiff,
+                "Select a file",
+            );
+            app.diff_height = h;
+        }
+        CompareView::Commits => {
+            let [top, bottom] =
+                Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .areas(body);
+            let head_n = clean(&cmp.head);
+            let base_n = clean(&cmp.base);
+            for (area, title, commits, id) in [
+                (
+                    top,
+                    format!(
+                        " ↑ {} commits on {head_n} not on {base_n} ",
+                        cmp.ahead.len()
+                    ),
+                    &cmp.ahead,
+                    ListId::Ahead,
+                ),
+                (
+                    bottom,
+                    format!(
+                        " ↓ {} commits on {base_n} not on {head_n} ",
+                        cmp.behind.len()
+                    ),
+                    &cmp.behind,
+                    ListId::Behind,
+                ),
+            ] {
+                let block = pane(Line::styled(title, theme::accent()), false);
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+                if commits.is_empty() {
+                    f.render_widget(Paragraph::new(Line::styled("None", theme::dim())), inner);
+                    continue;
+                }
+                let rows = commit_rows(commits, inner.width as usize);
+                let mut sel = if id == ListId::Ahead {
+                    app.ahead_sel
+                } else {
+                    app.behind_sel
+                };
+                list(f, cx, inner, rows, &mut sel, id, true);
+                if id == ListId::Ahead {
+                    app.ahead_sel = sel;
+                } else {
+                    app.behind_sel = sel;
+                }
+            }
+        }
+    }
+}
+
+fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
+    let block = pane(Line::styled(" History ", theme::accent()), true);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    match &app.history {
+        None => f.render_widget(
+            Paragraph::new(Line::styled("Loading…", theme::dim())),
+            inner,
+        ),
+        Some(Err(e)) => f.render_widget(
+            Paragraph::new(Line::styled(clean(e), theme::error())),
+            inner,
+        ),
+        Some(Ok(h)) if h.is_empty() => f.render_widget(
+            Paragraph::new(Line::styled("No commits yet", theme::dim())),
+            inner,
+        ),
+        Some(Ok(h)) => {
+            let rows = commit_rows(h, inner.width as usize);
+            let mut sel = app.history_sel;
+            list(f, cx, inner, rows, &mut sel, ListId::History, true);
+            app.history_sel = sel;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ modals
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width.saturating_sub(2));
+    let h = h.min(area.height.saturating_sub(2));
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+fn modal_box(f: &mut Frame, area: Rect, title: &str) -> Rect {
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .title(Line::styled(
+            format!(" {title} "),
+            theme::accent().add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(theme::SURFACE).fg(theme::TEXT));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    }
+}
+
+fn row(r: Rect, i: u16) -> Rect {
+    Rect::new(r.x, r.y + i, r.width, 1).intersection(r)
+}
+
+fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
+    let Some(modal) = app.modal.clone() else {
+        return;
+    };
+    match modal {
+        Modal::Input {
+            kind,
+            title,
+            hint,
+            input,
+        } => {
+            let b = centered(area, 72, 8);
+            let inner = modal_box(f, b, &title);
+            f.render_widget(
+                Paragraph::new(Line::styled(hint, theme::dim())),
+                row(inner, 0),
+            );
+            input_field(f, cx, row(inner, 2), &input, "", true, kind.masked(), None);
+            cx.buttons(
+                f,
+                row(inner, 4),
+                &[
+                    ("OK", Action::ModalOk, Btn::Primary),
+                    ("Cancel", Action::ModalCancel, Btn::Normal),
+                ],
+                false,
+            );
+        }
+        Modal::NoRepo {
+            cwd,
+            last,
+            remember,
+        } => {
+            let b = centered(area, 76, 10);
+            let inner = modal_box(f, b, "Not a git repository");
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled(display_path(&cwd), theme::bold()),
+                        Span::raw(" is not inside a git repository."),
+                    ]),
+                    Line::styled("Where do you want to go?", theme::dim()),
+                ]),
+                Rect { height: 2, ..inner },
+            );
+            let last_label = last
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| format!("Open last repo: {}", n.to_string_lossy()))
+                .unwrap_or_else(|| "No last repo".into());
+            cx.buttons(
+                f,
+                row(inner, 3),
+                &[
+                    (
+                        last_label.as_str(),
+                        Action::NoRepoLast,
+                        if last.is_some() {
+                            Btn::Primary
+                        } else {
+                            Btn::Disabled
+                        },
+                    ),
+                    (
+                        "Repo browser",
+                        Action::NoRepoBrowser,
+                        if last.is_some() {
+                            Btn::Normal
+                        } else {
+                            Btn::Primary
+                        },
+                    ),
+                    ("git init here", Action::NoRepoInit, Btn::Normal),
+                ],
+                false,
+            );
+            let check = format!(
+                "{} Remember my choice (change later in Settings)",
+                if remember { "[x]" } else { "[ ]" }
+            );
+            let r = row(inner, 5);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    check,
+                    if remember {
+                        theme::accent()
+                    } else {
+                        theme::dim()
+                    },
+                )),
+                r,
+            );
+            cx.hit(r, Action::ToggleRemember);
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    "keys: l last · b browser · i init · space remember",
+                    theme::dim(),
+                )),
+                row(inner, 7),
+            );
+        }
+        Modal::Github { filter, state, ssh } => {
+            let b = centered(
+                area,
+                area.width.saturating_sub(8).min(110),
+                area.height.saturating_sub(4).min(34),
+            );
+            let inner = modal_box(f, b, "Clone from GitHub");
+            let [top, opts, body, foot] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+            input_field(f, cx, top, &filter, "type to filter", true, false, None);
+            let x = cx.buttons(
+                f,
+                row(opts, 0),
+                &[
+                    (
+                        "HTTPS",
+                        Action::GhToggleProtocol,
+                        if ssh { Btn::Normal } else { Btn::Active },
+                    ),
+                    (
+                        "SSH",
+                        Action::GhToggleProtocol,
+                        if ssh { Btn::Active } else { Btn::Normal },
+                    ),
+                ],
+                false,
+            );
+            let root = display_path(&app.state.clone_root());
+            let src = match &state {
+                GhState::Loaded { source, .. } => format!("  token from {}", source.label()),
+                _ => String::new(),
+            };
+            let o = row(opts, 0);
+            if x < o.x + o.width {
+                f.render_widget(
+                    Paragraph::new(Line::styled(format!(" → {root}/<name>{src}"), theme::dim())),
+                    Rect {
+                        x,
+                        width: o.x + o.width - x,
+                        ..o
+                    },
+                );
+            }
+            match state {
+                GhState::Loading => f.render_widget(
+                    Paragraph::new(Line::styled("Loading your repositories…", theme::accent())),
+                    body,
+                ),
+                GhState::NoToken | GhState::Error(_) => {
+                    let mut lines = Vec::new();
+                    if let GhState::Error(e) = &state {
+                        lines.push(Line::styled(clean(e), theme::error()));
+                        lines.push(Line::raw(""));
+                    }
+                    lines.extend([
+                        Line::styled("gitrust needs a GitHub token to list your repositories. It looks in order at:", theme::bold()),
+                        Line::raw("  1. GITHUB_TOKEN or GH_TOKEN environment variables"),
+                        Line::raw("  2. the GitHub CLI login (`gh auth login`), the easiest option"),
+                        Line::raw("  3. a token you save here, kept in your OS keychain, never in a file"),
+                        Line::raw(""),
+                        Line::styled("Cloning itself uses your normal git auth (ssh-agent / credential helper).", theme::dim()),
+                        Line::styled("You can always clone by URL instead.", theme::dim()),
+                    ]);
+                    let n = lines.len() as u16;
+                    f.render_widget(Paragraph::new(lines), body);
+                    cx.buttons(
+                        f,
+                        row(body, n + 1),
+                        &[
+                            ("Enter token…", Action::GhEnterToken, Btn::Primary),
+                            ("Clone URL…", Action::CloneUrl, Btn::Normal),
+                        ],
+                        false,
+                    );
+                }
+                GhState::Loaded { .. } => {
+                    let repos = app.filtered_gh();
+                    let w = body.width as usize;
+                    let rows: Vec<Line> = repos
+                        .iter()
+                        .map(|r| {
+                            let name_w = 40.min(w / 2);
+                            let mut tags = String::new();
+                            if r.private {
+                                tags.push_str(" private");
+                            }
+                            if r.fork {
+                                tags.push_str(" fork");
+                            }
+                            let desc_w = w.saturating_sub(name_w + tags.len() + 2);
+                            Line::from(vec![
+                                Span::styled(
+                                    format!("{:<name_w$}", truncate(&clean(&r.full_name), name_w)),
+                                    theme::bold(),
+                                ),
+                                Span::styled(tags, theme::accent()),
+                                Span::raw("  "),
+                                Span::styled(
+                                    clean(r.description.as_deref().unwrap_or(""))
+                                        .chars()
+                                        .take(desc_w)
+                                        .collect::<String>(),
+                                    theme::dim(),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    if rows.is_empty() {
+                        f.render_widget(
+                            Paragraph::new(Line::styled("No matching repositories", theme::dim())),
+                            body,
+                        );
+                    }
+                    let mut sel = app.modal_sel;
+                    list(f, cx, body, rows, &mut sel, ListId::Modal, true);
+                    app.modal_sel = sel;
+                }
+            }
+            cx.buttons(
+                f,
+                foot,
+                &[
+                    ("Clone", Action::ModalOk, Btn::Primary),
+                    ("Cancel", Action::ModalCancel, Btn::Normal),
+                ],
+                false,
+            );
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "double-click or Enter clones · Tab switches HTTPS/SSH",
+                    theme::dim(),
+                )),
+                Rect {
+                    x: foot.x + 22,
+                    width: foot.width.saturating_sub(22),
+                    ..foot
+                },
+            );
+        }
+        Modal::BranchPicker { side, filter } => {
+            let b = centered(area, 64, area.height.saturating_sub(6).min(26));
+            let inner = modal_box(
+                f,
+                b,
+                if side == Side::Base {
+                    "Base branch"
+                } else {
+                    "Compare branch"
+                },
+            );
+            let [top, body, foot] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+            input_field(
+                f,
+                cx,
+                row(top, 0),
+                &filter,
+                "type to filter (any ref or sha works)",
+                true,
+                false,
+                None,
+            );
+            let rows: Vec<Line> = app
+                .filtered_branches()
+                .into_iter()
+                .map(|b| Line::raw(clean(&b)))
+                .collect();
+            let mut sel = app.modal_sel;
+            list(f, cx, body, rows, &mut sel, ListId::Modal, true);
+            app.modal_sel = sel;
+            cx.buttons(
+                f,
+                foot,
+                &[
+                    ("Use", Action::ModalOk, Btn::Primary),
+                    ("Cancel", Action::ModalCancel, Btn::Normal),
+                ],
+                false,
+            );
+        }
+        Modal::Settings { token } => {
+            let b = centered(area, 86, 17);
+            let inner = modal_box(f, b, "Settings");
+            let label = |f: &mut Frame, r: Rect, s: &str| {
+                f.render_widget(
+                    Paragraph::new(Span::styled(format!("{s:<22}"), theme::dim())),
+                    Rect {
+                        width: 22.min(r.width),
+                        ..r
+                    },
+                );
+            };
+            let after = |r: Rect| Rect {
+                x: r.x + 22,
+                width: r.width.saturating_sub(22),
+                ..r
+            };
+
+            let r = row(inner, 0);
+            label(f, r, "Folder isn't a repo");
+            let cur = app.state.no_repo_action;
+            let st = |a| if cur == a { Btn::Active } else { Btn::Normal };
+            cx.buttons(
+                f,
+                after(r),
+                &[
+                    (
+                        "Ask",
+                        Action::ChooseNoRepo(NoRepoAction::Ask),
+                        st(NoRepoAction::Ask),
+                    ),
+                    (
+                        "Repo browser",
+                        Action::ChooseNoRepo(NoRepoAction::Browser),
+                        st(NoRepoAction::Browser),
+                    ),
+                    (
+                        "Last repo",
+                        Action::ChooseNoRepo(NoRepoAction::LastRepo),
+                        st(NoRepoAction::LastRepo),
+                    ),
+                ],
+                false,
+            );
+
+            let r = row(inner, 2);
+            label(f, r, "Editor / IDE");
+            let editor = match &app.state.editor {
+                Some(e) => e.clone(),
+                None => match ide::KNOWN_GUI_EDITORS
+                    .iter()
+                    .find(|e| ide::which(e).is_some())
+                {
+                    Some(e) => format!("auto: {e}"),
+                    None => "auto: system default app".into(),
+                },
+            };
+            let x = cx.buttons(
+                f,
+                after(r),
+                &[
+                    ("Change…", Action::EditEditor, Btn::Normal),
+                    ("Auto-detect", Action::AutoEditor, Btn::Normal),
+                ],
+                false,
+            );
+            f.render_widget(
+                Paragraph::new(Span::raw(format!(" {}", clean(&editor)))),
+                Rect {
+                    x,
+                    width: (r.x + r.width).saturating_sub(x),
+                    ..r
+                },
+            );
+
+            let r = row(inner, 4);
+            label(f, r, "Clone folder");
+            let x = cx.buttons(
+                f,
+                after(r),
+                &[("Change…", Action::EditCloneRoot, Btn::Normal)],
+                false,
+            );
+            f.render_widget(
+                Paragraph::new(Span::raw(format!(
+                    " {}",
+                    display_path(&app.state.clone_root())
+                ))),
+                Rect {
+                    x,
+                    width: (r.x + r.width).saturating_sub(x),
+                    ..r
+                },
+            );
+
+            let r = row(inner, 6);
+            label(f, r, "GitHub token");
+            let status = match token {
+                None => "checking…".to_string(),
+                Some(None) => "not found".to_string(),
+                Some(Some(s)) => format!("found in {}", s.label()),
+            };
+            let x = cx.buttons(
+                f,
+                after(r),
+                &[
+                    ("Save to keychain…", Action::GhEnterToken, Btn::Normal),
+                    (
+                        "Remove from keychain",
+                        Action::DeleteToken,
+                        if token == Some(Some(TokenSource::Keychain)) {
+                            Btn::Normal
+                        } else {
+                            Btn::Disabled
+                        },
+                    ),
+                ],
+                false,
+            );
+            f.render_widget(
+                Paragraph::new(Span::raw(format!(" {status}"))),
+                Rect {
+                    x,
+                    width: (r.x + r.width).saturating_sub(x),
+                    ..r
+                },
+            );
+
+            let notes = vec![
+                Line::styled(
+                    "Security: gitrust stores no passwords or tokens in its own files. Git uses your",
+                    theme::dim(),
+                ),
+                Line::styled(
+                    "ssh-agent and git credential helper; the GitHub API token comes from env vars,",
+                    theme::dim(),
+                ),
+                Line::styled("the gh CLI, or the OS keychain.", theme::dim()),
+                Line::raw(""),
+                Line::styled(
+                    format!(
+                        "Settings file: {}",
+                        default_path()
+                            .map(|p| display_path(&p))
+                            .unwrap_or_else(|| "(none)".into())
+                    ),
+                    theme::dim(),
+                ),
+            ];
+            f.render_widget(
+                Paragraph::new(notes),
+                Rect {
+                    y: inner.y + 8,
+                    height: inner.height.saturating_sub(9),
+                    ..inner
+                },
+            );
+            cx.buttons(
+                f,
+                row(inner, inner.height.saturating_sub(1)),
+                &[("Close", Action::ModalCancel, Btn::Primary)],
+                false,
+            );
+        }
+        Modal::Help => {
+            let b = centered(area, 78, 28);
+            let inner = modal_box(f, b, "gitrust TUI: mouse and keys");
+            let k = |key: &str, what: &str| {
+                Line::from(vec![
+                    Span::styled(format!("{key:<18}"), theme::accent()),
+                    Span::raw(what.to_string()),
+                ])
+            };
+            let lines = vec![
+                Line::styled(
+                    "Everything is clickable. Wheel scrolls lists and diffs. Double-click opens.",
+                    theme::bold(),
+                ),
+                Line::raw(""),
+                k("1 2 3 4 / Tab", "Changes, Branches, Compare, History"),
+                k("↑ ↓ j k", "move selection"),
+                k("PgUp PgDn J K", "scroll the diff"),
+                k("space / a", "include file in commit / toggle all"),
+                k("c", "write commit summary (Enter commits)"),
+                k("f  p  P", "fetch, pull, push"),
+                k("r  F5", "refresh"),
+                k("e  /  E", "open selected file / repo in your IDE"),
+                k("Enter", "open repo · check out branch · open file"),
+                k("n", "new branch (Branches tab)"),
+                k("c", "compare selected branch with current (Branches)"),
+                k(
+                    "s  v  B  H",
+                    "Compare: swap, files/commits, pick base, pick compare",
+                ),
+                k("b  Esc", "repository browser"),
+                k(
+                    "a s c g d /",
+                    "Repos: add, import folder, clone URL, GitHub, remove, filter",
+                ),
+                k(",", "settings"),
+                k("q  Ctrl+C", "quit"),
+                Line::raw(""),
+                Line::styled("Press any key or click Close.", theme::dim()),
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+            cx.buttons(
+                f,
+                row(inner, inner.height.saturating_sub(1)),
+                &[("Close", Action::ModalCancel, Btn::Primary)],
+                false,
+            );
+        }
+    }
+}

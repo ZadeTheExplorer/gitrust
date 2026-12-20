@@ -3,10 +3,12 @@
 //! [`Event`] while the UI keeps painting.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
+use crate::compare::{self, Comparison};
 use crate::git_ops::{self, CommitInfo, FileChange, FileDiff, Snapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +111,21 @@ pub enum Job {
         path: PathBuf,
         init: bool,
     },
+    /// Branch comparison (merge base of `base`..`head`).
+    Compare {
+        generation: u64,
+        repo: PathBuf,
+        base: String,
+        head: String,
+    },
+    CompareDiff {
+        generation: u64,
+        repo: PathBuf,
+        base: String,
+        head: String,
+        path: String,
+        old_path: Option<String>,
+    },
     Undo {
         repo: PathBuf,
     },
@@ -158,32 +175,46 @@ pub enum Event {
     /// Undo returns the undone commit's message to refill the commit box.
     Undone(git_ops::Result<String>),
     RepoAdded(git_ops::Result<PathBuf>),
+    Compare {
+        generation: u64,
+        result: git_ops::Result<Comparison>,
+    },
+    CompareDiff {
+        generation: u64,
+        result: git_ops::Result<FileDiff>,
+    },
     Cloned(git_ops::Result<PathBuf>),
 }
 
 pub struct Worker {
     tx: Sender<Event>,
     pub rx: Receiver<Event>,
-    ctx: egui::Context,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Worker {
-    pub fn new(ctx: egui::Context) -> Self {
+    /// `wake` is called after every event is sent, so the UI can redraw
+    /// (egui: `request_repaint`; a TUI can ignore it and poll `rx`).
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (tx, rx) = unbounded();
-        Self { tx, rx, ctx }
+        Self {
+            tx,
+            rx,
+            wake: Arc::new(wake),
+        }
     }
 
     /// Runs a job on its own thread. Read-only jobs carry a generation
     /// number so the UI can drop stale results.
     pub fn run(&self, job: Job) {
         let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
+        let wake = self.wake.clone();
         thread::Builder::new()
             .name("gitrust-job".into())
             .spawn(move || {
                 let send = |e: Event| {
                     let _ = tx.send(e);
-                    ctx.request_repaint();
+                    wake();
                 };
                 let progress = |msg: String| send(Event::Progress(msg));
                 let done =
@@ -260,6 +291,32 @@ impl Worker {
                         };
                         send(Event::RepoAdded(r));
                     }
+                    Job::Compare {
+                        generation,
+                        repo,
+                        base,
+                        head,
+                    } => send(Event::Compare {
+                        generation,
+                        result: compare::compare(&repo, &base, &head),
+                    }),
+                    Job::CompareDiff {
+                        generation,
+                        repo,
+                        base,
+                        head,
+                        path,
+                        old_path,
+                    } => send(Event::CompareDiff {
+                        generation,
+                        result: compare::compare_file_diff(
+                            &repo,
+                            &base,
+                            &head,
+                            &path,
+                            old_path.as_deref(),
+                        ),
+                    }),
                     Job::Undo { repo } => send(Event::Undone(git_ops::undo_last_commit(&repo))),
                     Job::Stash { repo } => done(Op::Stash, git_ops::stash_save(&repo)),
                     Job::StashPop { repo, index } => {

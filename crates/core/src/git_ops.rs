@@ -314,11 +314,10 @@ pub fn file_diff(repo_path: &Path, file: &str) -> Result<FileDiff> {
     let diff = repo
         .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
         .map_err(err)?;
-
     render_diff(&diff, file)
 }
 
-fn render_diff(diff: &git2::Diff, file: &str) -> Result<FileDiff> {
+pub(crate) fn render_diff(diff: &git2::Diff, file: &str) -> Result<FileDiff> {
     let mut out = FileDiff {
         path: file.to_string(),
         ..Default::default()
@@ -354,7 +353,7 @@ fn render_diff(diff: &git2::Diff, file: &str) -> Result<FileDiff> {
         while text.ends_with('\n') || text.ends_with('\r') {
             text.pop();
         }
-        // Tabs render poorly in egui labels; expand them.
+        // Tabs render poorly in egui labels and terminals; expand them.
         if text.contains('\t') {
             text = text.replace('\t', "    ");
         }
@@ -604,8 +603,10 @@ pub fn create_branch(repo_path: &Path, name: &str, checkout: bool) -> Result<Str
 /// Progress sink for network operations.
 pub type Progress<'a> = &'a dyn Fn(String);
 
-fn callbacks<'a>(repo: &Repository, progress: Progress<'a>) -> RemoteCallbacks<'a> {
-    let config = repo.config().ok();
+pub(crate) fn callbacks<'a>(
+    config: Option<git2::Config>,
+    progress: Progress<'a>,
+) -> RemoteCallbacks<'a> {
     let mut attempts = 0u32;
     let mut cb = RemoteCallbacks::new();
     cb.credentials(move |url, username, allowed| {
@@ -662,7 +663,7 @@ fn callbacks<'a>(repo: &Repository, progress: Progress<'a>) -> RemoteCallbacks<'
     cb
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -670,7 +671,7 @@ fn home_dir() -> Option<PathBuf> {
 
 /// Errors where shelling out to the user's `git` is likely to succeed
 /// (credential managers, SSH configs, proxies libgit2 does not know about).
-fn should_fallback(e: &git2::Error) -> bool {
+pub(crate) fn should_fallback(e: &git2::Error) -> bool {
     e.code() == ErrorCode::Auth
         || matches!(
             e.class(),
@@ -680,7 +681,7 @@ fn should_fallback(e: &git2::Error) -> bool {
         || e.message().contains("credentials")
 }
 
-fn git_cli(repo_path: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git_cli(repo_path: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_path).args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -734,7 +735,7 @@ fn fetch_native(
 ) -> std::result::Result<(), git2::Error> {
     let mut remote = repo.find_remote(remote_name)?;
     let mut fo = FetchOptions::new();
-    fo.remote_callbacks(callbacks(repo, progress));
+    fo.remote_callbacks(callbacks(repo.config().ok(), progress));
     fo.download_tags(git2::AutotagOption::Auto);
     fo.prune(git2::FetchPrune::On);
     let refspecs: [&str; 0] = [];
@@ -867,7 +868,7 @@ pub fn push(repo_path: &Path, progress: Progress) -> Result<String> {
     progress(format!("Pushing {branch_name} to {remote_name}…"));
     let native = (|| -> std::result::Result<(), git2::Error> {
         let mut remote = repo.find_remote(&remote_name)?;
-        let mut cbs = callbacks(&repo, progress);
+        let mut cbs = callbacks(repo.config().ok(), progress);
         // Server-side rejections (non-fast-forward, protected branch) arrive here.
         let rejected = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let rej = rejected.clone();
@@ -918,6 +919,19 @@ pub fn push(repo_path: &Path, progress: Progress) -> Result<String> {
 // ---------------------------------------------------------------------------
 
 /// Commits reachable from HEAD, newest first.
+pub(crate) fn commit_info(c: &git2::Commit) -> CommitInfo {
+    let author = c.author();
+    CommitInfo {
+        id: c.id().to_string(),
+        summary: c.summary().ok().flatten().unwrap_or("").to_string(),
+        message: c.message().ok().unwrap_or("").to_string(),
+        author: author.name().ok().unwrap_or("").to_string(),
+        email: author.email().ok().unwrap_or("").to_string(),
+        time: author.when().seconds(),
+        parents: c.parent_count(),
+    }
+}
+
 pub fn history(repo_path: &Path, limit: usize) -> Result<Vec<CommitInfo>> {
     let repo = Repository::open(repo_path).map_err(err)?;
     let mut walk = repo.revwalk().map_err(err)?;
@@ -930,16 +944,7 @@ pub fn history(repo_path: &Path, limit: usize) -> Result<Vec<CommitInfo>> {
     for oid in walk.take(limit) {
         let oid = oid.map_err(err)?;
         let c = repo.find_commit(oid).map_err(err)?;
-        let author = c.author();
-        out.push(CommitInfo {
-            id: oid.to_string(),
-            summary: c.summary().ok().flatten().unwrap_or("").to_string(),
-            message: c.message().ok().unwrap_or("").to_string(),
-            author: author.name().ok().unwrap_or("").to_string(),
-            email: author.email().ok().unwrap_or("").to_string(),
-            time: author.when().seconds(),
-            parents: c.parent_count(),
-        });
+        out.push(commit_info(&c));
     }
     Ok(out)
 }

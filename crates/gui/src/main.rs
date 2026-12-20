@@ -3,9 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod git_ops;
 mod theme;
-mod worker;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

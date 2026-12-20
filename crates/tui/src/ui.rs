@@ -4,11 +4,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gitrust_core::accounts::Provider;
 use gitrust_core::compare::Comparison;
 use gitrust_core::conflicts::{ConflictKind, ConflictState};
 use gitrust_core::git_ops::CommitInfo;
 use gitrust_core::git_ops::{ChangeKind, FileDiff, LineKind};
-use gitrust_core::github::TokenSource;
 use gitrust_core::ide;
 use gitrust_core::partial::{Check, Selection};
 use gitrust_core::rebase::Action as PlanAction;
@@ -24,8 +24,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    Action, App, CompareView, Focus, GhState, HistPane, ListId, Modal, Screen, ScrollId, Sel, Side,
-    Tab, display_path,
+    Action, App, CompareView, Focus, HistPane, ListId, Modal, RemoteState, Screen, ScrollId, Sel,
+    Side, Tab, display_path,
 };
 use crate::input::TextInput;
 use crate::theme;
@@ -636,7 +636,7 @@ fn draw_repos(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         ("Add…", Action::AddRepo, Btn::Normal),
         ("Import folder…", Action::ScanFolder, Btn::Normal),
         ("Clone URL…", Action::CloneUrl, Btn::Normal),
-        ("Clone from GitHub…", Action::CloneGithub, Btn::Normal),
+        ("Clone from account…", Action::CloneFromAccount, Btn::Normal),
         ("IDE", Action::OpenIdeRepo, en(has)),
         ("Remove", Action::RemoveRepo, en(has)),
         ("Settings", Action::Settings, Btn::Normal),
@@ -700,7 +700,7 @@ fn draw_repos(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 theme::dim(),
             ),
             Line::styled(
-                "  or clone one from a URL or your GitHub account.",
+                "  or clone one from a URL or your GitHub / GitLab account.",
                 theme::dim(),
             ),
         ];
@@ -714,7 +714,7 @@ fn draw_repos(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                     ("Add existing…", Action::AddRepo, Btn::Primary),
                     ("Import folder…", Action::ScanFolder, Btn::Normal),
                     ("Clone URL…", Action::CloneUrl, Btn::Normal),
-                    ("Clone from GitHub…", Action::CloneGithub, Btn::Normal),
+                    ("Clone from account…", Action::CloneFromAccount, Btn::Normal),
                 ],
                 false,
             );
@@ -1949,6 +1949,27 @@ fn truncate_end(s: &str, w: usize) -> String {
 
 // ------------------------------------------------------------------ modals
 
+/// Greedy word wrap; explicit newlines start a new line.
+fn wrap_text(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out = Vec::new();
+    for para in s.split('\n') {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let len = line.chars().count();
+            if len > 0 && len + 1 + word.chars().count() > width {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        out.push(line);
+    }
+    out
+}
+
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width.saturating_sub(2));
     let h = h.min(area.height.saturating_sub(2));
@@ -1995,16 +2016,34 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             hint,
             input,
         } => {
-            let b = centered(area, 72, 8);
+            let w = if hint.len() > 70 { 90 } else { 72 };
+            let w = w.min(area.width.saturating_sub(2));
+            let lines = wrap_text(&hint, w.saturating_sub(4) as usize);
+            let n = lines.len() as u16;
+            let b = centered(area, w, n + 7);
             let inner = modal_box(f, b, &title);
             f.render_widget(
-                Paragraph::new(Line::styled(hint, theme::dim())),
-                row(inner, 0),
+                Paragraph::new(
+                    lines
+                        .into_iter()
+                        .map(|l| Line::styled(l, theme::dim()))
+                        .collect::<Vec<_>>(),
+                ),
+                Rect { height: n, ..inner },
             );
-            input_field(f, cx, row(inner, 2), &input, "", true, kind.masked(), None);
+            input_field(
+                f,
+                cx,
+                row(inner, n + 1),
+                &input,
+                "",
+                true,
+                kind.masked(),
+                None,
+            );
             cx.buttons(
                 f,
-                row(inner, 4),
+                row(inner, n + 3),
                 &[
                     ("OK", Action::ModalOk, Btn::Primary),
                     ("Cancel", Action::ModalCancel, Btn::Normal),
@@ -2085,20 +2124,51 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 row(inner, 7),
             );
         }
-        Modal::Github { filter, state, ssh } => {
+        Modal::Remote {
+            filter,
+            state,
+            ssh,
+            accounts,
+            current,
+        } => {
             let b = centered(
                 area,
                 area.width.saturating_sub(8).min(110),
                 area.height.saturating_sub(4).min(34),
             );
-            let inner = modal_box(f, b, "Clone from GitHub");
-            let [top, opts, body, foot] = Layout::vertical([
+            let title = match accounts.get(current) {
+                Some(a) => format!("Clone from {}", a.label()),
+                None => "Clone from account".into(),
+            };
+            let inner = modal_box(f, b, &title);
+            let multi = accounts.len() > 1;
+            let [acct_row, top, opts, body, foot] = Layout::vertical([
+                Constraint::Length(if multi { 2 } else { 0 }),
                 Constraint::Length(1),
                 Constraint::Length(2),
                 Constraint::Min(1),
                 Constraint::Length(1),
             ])
             .areas(inner);
+            if multi {
+                let labels: Vec<String> = accounts.iter().map(|a| clean(&a.label())).collect();
+                let btns: Vec<(&str, Action, Btn)> = labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        (
+                            l.as_str(),
+                            Action::PickAccount(i),
+                            if i == current {
+                                Btn::Active
+                            } else {
+                                Btn::Normal
+                            },
+                        )
+                    })
+                    .collect();
+                cx.buttons(f, row(acct_row, 0), &btns, false);
+            }
             input_field(f, cx, top, &filter, "type to filter", true, false, None);
             let x = cx.buttons(
                 f,
@@ -2118,14 +2188,10 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 false,
             );
             let root = display_path(&app.state.clone_root());
-            let src = match &state {
-                GhState::Loaded { source, .. } => format!("  token from {}", source.label()),
-                _ => String::new(),
-            };
             let o = row(opts, 0);
             if x < o.x + o.width {
                 f.render_widget(
-                    Paragraph::new(Line::styled(format!(" → {root}/<name>{src}"), theme::dim())),
+                    Paragraph::new(Line::styled(format!(" → {root}/<name>"), theme::dim())),
                     Rect {
                         x,
                         width: o.x + o.width - x,
@@ -2134,39 +2200,50 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 );
             }
             match state {
-                GhState::Loading => f.render_widget(
+                RemoteState::Loading => f.render_widget(
                     Paragraph::new(Line::styled("Loading your repositories…", theme::accent())),
                     body,
                 ),
-                GhState::NoToken | GhState::Error(_) => {
+                RemoteState::NoAccount | RemoteState::Error(_) => {
                     let mut lines = Vec::new();
-                    if let GhState::Error(e) = &state {
-                        lines.push(Line::styled(clean(e), theme::error()));
+                    if let RemoteState::Error(e) = &state {
+                        for l in wrap_text(&clean(e), body.width as usize) {
+                            lines.push(Line::styled(l, theme::error()));
+                        }
                         lines.push(Line::raw(""));
                     }
                     lines.extend([
-                        Line::styled("gitrust needs a GitHub token to list your repositories. It looks in order at:", theme::bold()),
-                        Line::raw("  1. GITHUB_TOKEN or GH_TOKEN environment variables"),
-                        Line::raw("  2. the GitHub CLI login (`gh auth login`), the easiest option"),
-                        Line::raw("  3. a token you save here, kept in your OS keychain, never in a file"),
+                        Line::styled("Sign in to list the repositories you can clone.", theme::bold()),
+                        Line::raw("  GitHub: uses your `gh auth login` or GITHUB_TOKEN if present, else asks for a token."),
+                        Line::raw("  GitLab (gitlab.com or your company's server): asks for the address, then a token,"),
+                        Line::raw("  unless `glab` is already signed in there."),
                         Line::raw(""),
-                        Line::styled("Cloning itself uses your normal git auth (ssh-agent / credential helper).", theme::dim()),
-                        Line::styled("You can always clone by URL instead.", theme::dim()),
+                        Line::styled("Tokens are kept in your OS keychain, never in gitrust's files. Cloning tries", theme::dim()),
+                        Line::styled("ssh-agent and your git credential helper first, then the account's token.", theme::dim()),
                     ]);
                     let n = lines.len() as u16;
                     f.render_widget(Paragraph::new(lines), body);
-                    cx.buttons(
-                        f,
-                        row(body, n + 1),
-                        &[
-                            ("Enter token…", Action::GhEnterToken, Btn::Primary),
-                            ("Clone URL…", Action::CloneUrl, Btn::Normal),
-                        ],
-                        false,
-                    );
+                    let mut btns = vec![
+                        (
+                            "Sign in to GitHub…",
+                            Action::SignIn(Provider::GitHub),
+                            Btn::Primary,
+                        ),
+                        (
+                            "Sign in to GitLab…",
+                            Action::SignIn(Provider::GitLab),
+                            Btn::Normal,
+                        ),
+                        ("Clone URL…", Action::CloneUrl, Btn::Normal),
+                    ];
+                    if matches!(state, RemoteState::Error(_)) {
+                        btns.insert(0, ("New token…", Action::ModalOk, Btn::Primary));
+                        btns[1].2 = Btn::Normal;
+                    }
+                    cx.buttons(f, row(body, n + 1), &btns, false);
                 }
-                GhState::Loaded { .. } => {
-                    let repos = app.filtered_gh();
+                RemoteState::Loaded(_) => {
+                    let repos = app.filtered_remote();
                     let w = body.width as usize;
                     let rows: Vec<Line> = repos
                         .iter()
@@ -2208,7 +2285,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                     app.modal_sel = sel;
                 }
             }
-            cx.buttons(
+            let x = cx.buttons(
                 f,
                 foot,
                 &[
@@ -2217,17 +2294,21 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 ],
                 false,
             );
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    "double-click or Enter clones · Tab switches HTTPS/SSH",
-                    theme::dim(),
-                )),
-                Rect {
-                    x: foot.x + 22,
-                    width: foot.width.saturating_sub(22),
-                    ..foot
-                },
-            );
+            let keys = if multi {
+                "  Enter clones · Tab HTTPS/SSH · Shift+Tab next account"
+            } else {
+                "  Enter clones · Tab switches HTTPS/SSH"
+            };
+            if x < foot.x + foot.width {
+                f.render_widget(
+                    Paragraph::new(Span::styled(keys, theme::dim())),
+                    Rect {
+                        x,
+                        width: foot.x + foot.width - x,
+                        ..foot
+                    },
+                );
+            }
         }
         Modal::BranchPicker { side, filter } => {
             let b = centered(area, 64, area.height.saturating_sub(6).min(26));
@@ -2274,8 +2355,9 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 false,
             );
         }
-        Modal::Settings { token } => {
-            let b = centered(area, 86, 17);
+        Modal::Settings { accounts } => {
+            let n_acct = accounts.as_ref().map_or(1, |a| a.len().max(1)) as u16;
+            let b = centered(area, 90, 19 + n_acct);
             let inner = modal_box(f, b, "Settings");
             let label = |f: &mut Frame, r: Rect, s: &str| {
                 f.render_widget(
@@ -2370,48 +2452,81 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             );
 
             let r = row(inner, 6);
-            label(f, r, "GitHub token");
-            let status = match token {
-                None => "checking…".to_string(),
-                Some(None) => "not found".to_string(),
-                Some(Some(s)) => format!("found in {}", s.label()),
-            };
-            let x = cx.buttons(
+            label(f, r, "Accounts");
+            cx.buttons(
                 f,
                 after(r),
                 &[
-                    ("Save to keychain…", Action::GhEnterToken, Btn::Normal),
                     (
-                        "Remove from keychain",
-                        Action::DeleteToken,
-                        if token == Some(Some(TokenSource::Keychain)) {
-                            Btn::Normal
-                        } else {
-                            Btn::Disabled
-                        },
+                        "Sign in to GitHub…",
+                        Action::SignIn(Provider::GitHub),
+                        Btn::Normal,
+                    ),
+                    (
+                        "Sign in to GitLab…",
+                        Action::SignIn(Provider::GitLab),
+                        Btn::Normal,
                     ),
                 ],
                 false,
             );
-            f.render_widget(
-                Paragraph::new(Span::raw(format!(" {status}"))),
-                Rect {
-                    x,
-                    width: (r.x + r.width).saturating_sub(x),
-                    ..r
-                },
-            );
+            match &accounts {
+                None => f.render_widget(
+                    Paragraph::new(Span::styled("checking…", theme::dim())),
+                    after(row(inner, 7)),
+                ),
+                Some(list) if list.is_empty() => f.render_widget(
+                    Paragraph::new(Span::styled("not signed in", theme::dim())),
+                    after(row(inner, 7)),
+                ),
+                Some(list) => {
+                    for (i, st) in list.iter().enumerate() {
+                        let r = after(row(inner, 7 + i as u16));
+                        let x = cx.buttons(
+                            f,
+                            r,
+                            &[("Sign out", Action::SignOut(i), Btn::Normal)],
+                            false,
+                        );
+                        let status = match st.source {
+                            Some(src) => format!("token from {}", src.label(st.account.provider)),
+                            None => "token missing: sign in again".into(),
+                        };
+                        f.render_widget(
+                            Paragraph::new(Line::from(vec![
+                                Span::raw(format!(" {}", clean(&st.account.label()))),
+                                Span::styled(
+                                    format!("  {status}"),
+                                    if st.source.is_some() {
+                                        theme::dim()
+                                    } else {
+                                        theme::error()
+                                    },
+                                ),
+                            ])),
+                            Rect {
+                                x,
+                                width: (r.x + r.width).saturating_sub(x),
+                                ..r
+                            },
+                        );
+                    }
+                }
+            }
 
             let notes = vec![
                 Line::styled(
-                    "Security: gitrust stores no passwords or tokens in its own files. Git uses your",
+                    "Security: gitrust stores no passwords or tokens in its own files. Tokens come from",
                     theme::dim(),
                 ),
                 Line::styled(
-                    "ssh-agent and git credential helper; the GitHub API token comes from env vars,",
+                    "env vars, the gh/glab CLI, or the OS keychain. Git tries ssh-agent and your credential",
                     theme::dim(),
                 ),
-                Line::styled("the gh CLI, or the OS keychain.", theme::dim()),
+                Line::styled(
+                    "helper first; an account's token is only used for HTTPS to that account's server.",
+                    theme::dim(),
+                ),
                 Line::raw(""),
                 Line::styled(
                     format!(
@@ -2426,8 +2541,8 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             f.render_widget(
                 Paragraph::new(notes),
                 Rect {
-                    y: inner.y + 8,
-                    height: inner.height.saturating_sub(9),
+                    y: inner.y + 8 + n_acct,
+                    height: inner.height.saturating_sub(9 + n_acct),
                     ..inner
                 },
             );
@@ -2599,7 +2714,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 k("b  Esc", "repository browser"),
                 k(
                     "a s c g d /",
-                    "Repos: add, import folder, clone URL, GitHub, remove, filter",
+                    "Repos: add, import folder, clone URL, from account, remove, filter",
                 ),
                 k(",", "settings"),
                 k("q  Ctrl+C", "quit"),

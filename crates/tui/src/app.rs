@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use gitrust_core::accounts::{self, Account, AccountStatus, Provider, RemoteRepo};
 use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::compare::{self, Comparison};
 use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot, StashInfo,
     repo_name_from_url,
 };
-use gitrust_core::github::{self, GhRepo, TokenSource};
 use gitrust_core::ide;
 use gitrust_core::partial::{Reload, Selection};
 use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
@@ -173,7 +173,7 @@ pub enum Action {
     AddRepo,
     ScanFolder,
     CloneUrl,
-    CloneGithub,
+    CloneFromAccount,
     RemoveRepo,
     Settings,
     // Branches
@@ -196,12 +196,16 @@ pub enum Action {
     NoRepoBrowser,
     NoRepoInit,
     GhToggleProtocol,
-    GhEnterToken,
+    /// Start sign-in (GitLab asks for the server address first).
+    SignIn(Provider),
+    /// Sign out of the Nth account shown in Settings.
+    SignOut(usize),
+    /// Show repositories of the Nth account in the clone dialog.
+    PickAccount(usize),
     ChooseNoRepo(NoRepoAction),
     EditEditor,
     AutoEditor,
     EditCloneRoot,
-    DeleteToken,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,24 +218,33 @@ pub enum InputKind {
     RenameBranch { old: String },
     Editor,
     CloneRoot,
-    GithubToken,
+    GitlabHost,
+    Token { provider: Provider, host: String },
 }
 
 impl InputKind {
     pub fn masked(&self) -> bool {
-        matches!(self, InputKind::GithubToken)
+        matches!(self, InputKind::Token { .. })
     }
 }
 
 #[derive(Clone, Debug)]
-pub enum GhState {
+pub enum RemoteState {
     Loading,
-    NoToken,
+    /// No account with a working token: offer sign-in.
+    NoAccount,
     Error(String),
-    Loaded {
-        repos: Vec<GhRepo>,
-        source: TokenSource,
-    },
+    Loaded(Vec<RemoteRepo>),
+}
+
+/// A sign-in in progress. `detecting`: looking for an existing login
+/// (env var, gh/glab, keychain) before asking for a token.
+#[derive(Clone, Debug)]
+struct SignInFlow {
+    provider: Provider,
+    host: String,
+    detecting: bool,
+    from_settings: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -247,17 +260,21 @@ pub enum Modal {
         last: Option<PathBuf>,
         remember: bool,
     },
-    Github {
+    /// Clone from a signed-in GitHub/GitLab account.
+    Remote {
         filter: TextInput,
-        state: GhState,
+        state: RemoteState,
         ssh: bool,
+        accounts: Vec<Account>,
+        current: usize,
     },
     BranchPicker {
         side: Side,
         filter: TextInput,
     },
     Settings {
-        token: Option<Option<TokenSource>>,
+        /// `None` while loading.
+        accounts: Option<Vec<AccountStatus>>,
     },
     Confirm {
         title: String,
@@ -325,10 +342,7 @@ impl Sel {
 }
 
 enum Bg {
-    Github(Result<(Vec<GhRepo>, TokenSource), Option<String>>),
     Scanned(PathBuf, Vec<PathBuf>),
-    TokenSaved(Result<(), String>),
-    TokenStatus(Option<TokenSource>),
 }
 
 pub struct App {
@@ -419,6 +433,7 @@ pub struct App {
 
     bg_tx: Sender<Bg>,
     bg_rx: Receiver<Bg>,
+    sign_in: Option<SignInFlow>,
 }
 
 pub fn expand_tilde(s: &str) -> PathBuf {
@@ -513,6 +528,7 @@ impl App {
             rewrite_gen: 0,
             bg_tx,
             bg_rx,
+            sign_in: None,
         }
     }
 
@@ -1130,21 +1146,151 @@ impl App {
                     Err(e) => self.notify(format!("Clone failed: {e}"), true),
                 }
             }
-        }
-    }
-
-    fn on_bg(&mut self, ev: Bg) {
-        match ev {
-            Bg::Github(result) => {
-                if let Some(Modal::Github { state, .. }) = &mut self.modal {
+            Event::Accounts(list) => self.on_accounts(list),
+            Event::SignedIn(result) => self.on_signed_in(result),
+            Event::SignedOut(result) => match result {
+                Ok(a) => {
+                    self.notify(format!("Signed out of {}", a.label()), false);
+                    if matches!(self.modal, Some(Modal::Settings { .. })) {
+                        self.open_settings();
+                    }
+                }
+                Err(e) => self.notify(e, true),
+            },
+            Event::RemoteRepos { account, result } => {
+                if let Some(Modal::Remote {
+                    state,
+                    accounts,
+                    current,
+                    ..
+                }) = &mut self.modal
+                    && accounts.get(*current) == Some(&account)
+                {
                     *state = match result {
-                        Ok((repos, source)) => GhState::Loaded { repos, source },
-                        Err(None) => GhState::NoToken,
-                        Err(Some(e)) => GhState::Error(e),
+                        Ok(repos) => RemoteState::Loaded(repos),
+                        Err(e) => RemoteState::Error(e),
                     };
                     self.modal_sel = Sel::default();
                 }
             }
+        }
+    }
+
+    fn on_accounts(&mut self, list: Vec<AccountStatus>) {
+        match &mut self.modal {
+            Some(Modal::Settings { accounts }) => *accounts = Some(list),
+            Some(Modal::Remote {
+                state: state @ RemoteState::Loading,
+                accounts,
+                current,
+                ..
+            }) if accounts.is_empty() => {
+                *accounts = list
+                    .into_iter()
+                    .filter(|s| s.source.is_some())
+                    .map(|s| s.account)
+                    .collect();
+                *current = 0;
+                match accounts.first() {
+                    None => *state = RemoteState::NoAccount,
+                    Some(a) => {
+                        let account = a.clone();
+                        self.worker.run(Job::RemoteRepos { account });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_signed_in(&mut self, result: Result<(Account, accounts::TokenSource), String>) {
+        let Some(flow) = self.sign_in.take() else {
+            return;
+        };
+        self.progress = None;
+        match result {
+            Ok((account, source)) => {
+                self.notify(
+                    format!(
+                        "Signed in to {} (token from {})",
+                        account.label(),
+                        source.label(account.provider)
+                    ),
+                    false,
+                );
+                if flow.from_settings {
+                    self.open_settings();
+                } else {
+                    self.open_remote();
+                }
+            }
+            // Nothing usable found, or the token was rejected: ask for one.
+            Err(e) => {
+                let note = if flow.detecting && e.starts_with("No existing") {
+                    None
+                } else {
+                    Some(e)
+                };
+                self.open_token_input(flow, note);
+            }
+        }
+    }
+
+    fn start_sign_in(&mut self, provider: Provider, host: String, token: Option<String>) {
+        let from_settings = matches!(self.modal, Some(Modal::Settings { .. }))
+            || self.sign_in.as_ref().is_some_and(|f| f.from_settings);
+        self.progress = Some(match token {
+            None => format!("Looking for an existing {} login…", provider.label()),
+            Some(_) => format!("Checking the token with {}…", provider.label()),
+        });
+        self.sign_in = Some(SignInFlow {
+            provider,
+            host: host.clone(),
+            detecting: token.is_none(),
+            from_settings,
+        });
+        self.modal = None;
+        self.worker.run(Job::SignIn {
+            provider,
+            host,
+            token,
+        });
+    }
+
+    fn open_token_input(&mut self, flow: SignInFlow, error: Option<String>) {
+        let p = flow.provider;
+        let mut hint = match &error {
+            Some(e) => format!("{e}\n\n"),
+            None => String::new(),
+        };
+        hint.push_str(&format!(
+            "Create a personal access token at {} (scopes: {}). \
+             gitrust checks it, then keeps it in your OS keychain only.",
+            p.token_page(&flow.host),
+            p.token_scopes()
+        ));
+        let title = match p {
+            Provider::GitHub => "GitHub token".to_string(),
+            Provider::GitLab => format!("GitLab token for {}", flow.host),
+        };
+        // Keep where we came from, so success returns there.
+        self.sign_in = Some(SignInFlow {
+            detecting: false,
+            ..flow.clone()
+        });
+        self.open_input(
+            InputKind::Token {
+                provider: p,
+                host: flow.host,
+            },
+            &title,
+            &hint,
+            String::new(),
+        );
+    }
+
+    fn on_bg(&mut self, ev: Bg) {
+        match ev {
             Bg::Scanned(root, found) => {
                 self.busy = None;
                 self.progress = None;
@@ -1158,18 +1304,6 @@ impl App {
                     ),
                     false,
                 );
-            }
-            Bg::TokenSaved(result) => match result {
-                Ok(()) => {
-                    self.notify("Token saved to the OS keychain", false);
-                    self.open_github();
-                }
-                Err(e) => self.notify(e, true),
-            },
-            Bg::TokenStatus(src) => {
-                if let Some(Modal::Settings { token }) = &mut self.modal {
-                    *token = Some(src);
-                }
             }
         }
     }
@@ -1208,27 +1342,40 @@ impl App {
         });
     }
 
-    pub fn open_github(&mut self) {
-        self.modal = Some(Modal::Github {
+    pub fn open_remote(&mut self) {
+        self.modal = Some(Modal::Remote {
             filter: TextInput::default(),
-            state: GhState::Loading,
+            state: RemoteState::Loading,
             ssh: false,
+            accounts: Vec::new(),
+            current: 0,
         });
         self.modal_sel = Sel::default();
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let r = match github::resolve_token() {
-                None => Err(None),
-                Some((tok, src)) => github::list_repos(&tok).map(|v| (v, src)).map_err(Some),
-            };
-            let _ = tx.send(Bg::Github(r));
-        });
+        self.worker.run(Job::Accounts);
     }
 
-    pub fn filtered_gh(&self) -> Vec<GhRepo> {
-        let Some(Modal::Github {
+    fn pick_account(&mut self, i: usize) {
+        if let Some(Modal::Remote {
+            state,
+            accounts,
+            current,
+            ..
+        }) = &mut self.modal
+            && let Some(a) = accounts.get(i)
+            && (i != *current || !matches!(state, RemoteState::Loading))
+        {
+            *current = i;
+            *state = RemoteState::Loading;
+            let account = a.clone();
+            self.modal_sel = Sel::default();
+            self.worker.run(Job::RemoteRepos { account });
+        }
+    }
+
+    pub fn filtered_remote(&self) -> Vec<RemoteRepo> {
+        let Some(Modal::Remote {
             filter,
-            state: GhState::Loaded { repos, .. },
+            state: RemoteState::Loaded(repos),
             ..
         }) = &self.modal
         else {
@@ -1256,28 +1403,19 @@ impl App {
         self.run_op(Op::Clone, Job::Clone { url, dest });
     }
 
-    fn clone_selected_gh(&mut self) {
-        let ssh = matches!(self.modal, Some(Modal::Github { ssh: true, .. }));
-        let Some(r) = self.filtered_gh().get(self.modal_sel.selected).cloned() else {
+    fn clone_selected_remote(&mut self) {
+        let ssh = matches!(self.modal, Some(Modal::Remote { ssh: true, .. }));
+        let Some(r) = self.filtered_remote().get(self.modal_sel.selected).cloned() else {
             return;
         };
+        let dest = self.state.clone_root().join(r.short_name());
         let url = if ssh { r.ssh_url } else { r.clone_url };
-        let name = r
-            .full_name
-            .rsplit('/')
-            .next()
-            .unwrap_or(&r.full_name)
-            .to_string();
-        let dest = self.state.clone_root().join(name);
         self.clone_into(url, dest);
     }
 
     fn open_settings(&mut self) {
-        self.modal = Some(Modal::Settings { token: None });
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(Bg::TokenStatus(github::resolve_token().map(|(_, s)| s)));
-        });
+        self.modal = Some(Modal::Settings { accounts: None });
+        self.worker.run(Job::Accounts);
     }
 
     // ------------------------------------------------------------ branches
@@ -1525,7 +1663,9 @@ impl App {
                 self.notify("Refreshed", false);
             }
             Action::Fetch | Action::Pull | Action::Push => {
-                let Some(repo) = self.repo.clone() else { return };
+                let Some(repo) = self.repo.clone() else {
+                    return;
+                };
                 let (op, job) = match action {
                     Action::Fetch => (Op::Fetch, Job::Fetch { repo }),
                     Action::Pull => (Op::Pull, Job::Pull { repo }),
@@ -1607,7 +1747,9 @@ impl App {
                 }
             }
             Action::Undo => {
-                let Some(repo) = self.repo.clone() else { return };
+                let Some(repo) = self.repo.clone() else {
+                    return;
+                };
                 if !self.can_rewrite_head() {
                     self.notify(
                         "Nothing to undo: the last commit is already pushed (or there is none)",
@@ -1631,7 +1773,9 @@ impl App {
                 self.confirm_discard(all);
             }
             Action::Stash => {
-                let Some(repo) = self.repo.clone() else { return };
+                let Some(repo) = self.repo.clone() else {
+                    return;
+                };
                 if self.snapshot.as_ref().is_some_and(|s| s.changes.is_empty()) {
                     self.notify("No local changes to stash", true);
                     return;
@@ -1639,7 +1783,9 @@ impl App {
                 self.run_op(Op::Stash, Job::Stash { repo });
             }
             Action::OpenRewrite => {
-                let Some(repo) = self.repo.clone() else { return };
+                let Some(repo) = self.repo.clone() else {
+                    return;
+                };
                 self.rewrite_gen += 1;
                 self.rewrite = RewriteUi {
                     loading: true,
@@ -1682,8 +1828,12 @@ impl App {
                 }
             }
             Action::RewriteApply => {
-                let Some(repo) = self.repo.clone() else { return };
-                let Some(plan) = self.rewrite.plan.clone() else { return };
+                let Some(repo) = self.repo.clone() else {
+                    return;
+                };
+                let Some(plan) = self.rewrite.plan.clone() else {
+                    return;
+                };
                 if !self.rewrite.changed() {
                     self.notify("Nothing changed", true);
                     return;
@@ -1725,7 +1875,9 @@ impl App {
                 self.run_op(Op::MarkResolved, Job::MarkResolved { repo, path });
             }
             Action::ContinueOp => {
-                let Some(repo) = self.repo.clone() else { return };
+                let Some(repo) = self.repo.clone() else {
+                    return;
+                };
                 let Some(state) = self.snapshot.as_ref().and_then(|s| s.in_progress.clone()) else {
                     return;
                 };
@@ -1767,7 +1919,9 @@ impl App {
                 self.modal_sel = Sel::default();
             }
             Action::StashRestore(index) => {
-                let Some(repo) = self.repo.clone() else { return };
+                let Some(repo) = self.repo.clone() else {
+                    return;
+                };
                 self.modal = None;
                 self.run_op(Op::StashPop, Job::StashPop { repo, index });
             }
@@ -1824,7 +1978,7 @@ impl App {
                 "HTTPS or SSH URL (GitHub, GitLab, anything git can reach)",
                 String::new(),
             ),
-            Action::CloneGithub => self.open_github(),
+            Action::CloneFromAccount => self.open_remote(),
             Action::RemoveRepo => {
                 if let Some(r) = self.selected_repo() {
                     self.state.remove_repo(&r.path);
@@ -1851,7 +2005,9 @@ impl App {
             Action::DeleteSelected => self.delete_selected(),
             Action::CompareSelected => {
                 let Some(snap) = &self.snapshot else { return };
-                let Some(b) = snap.branches.get(self.branches_sel.selected) else { return };
+                let Some(b) = snap.branches.get(self.branches_sel.selected) else {
+                    return;
+                };
                 self.cmp_head = Some(b.name.clone());
                 if let Some(cur) = snap.head_branch.clone()
                     && cur != b.name
@@ -1884,6 +2040,13 @@ impl App {
             Action::SetCompareView(v) => self.cmp_view = v,
             Action::ModalOk => self.modal_ok(),
             Action::ModalCancel => {
+                if let Some(Modal::Input {
+                    kind: InputKind::Token { .. } | InputKind::GitlabHost,
+                    ..
+                }) = &self.modal
+                {
+                    self.sign_in = None;
+                }
                 if matches!(self.modal, Some(Modal::NoRepo { .. })) {
                     self.screen = Screen::Repos;
                 }
@@ -1895,7 +2058,9 @@ impl App {
                 }
             }
             Action::NoRepoLast | Action::NoRepoBrowser => {
-                let Some(Modal::NoRepo { last, remember, .. }) = self.modal.take() else { return };
+                let Some(Modal::NoRepo { last, remember, .. }) = self.modal.take() else {
+                    return;
+                };
                 let want_last = action == Action::NoRepoLast;
                 if remember {
                     self.state.no_repo_action = if want_last {
@@ -1911,7 +2076,9 @@ impl App {
                 }
             }
             Action::NoRepoInit => {
-                let Some(Modal::NoRepo { cwd, .. }) = self.modal.take() else { return };
+                let Some(Modal::NoRepo { cwd, .. }) = self.modal.take() else {
+                    return;
+                };
                 self.open_after_add = true;
                 self.worker.run(Job::AddRepo {
                     path: cwd,
@@ -1919,16 +2086,39 @@ impl App {
                 });
             }
             Action::GhToggleProtocol => {
-                if let Some(Modal::Github { ssh, .. }) = &mut self.modal {
+                if let Some(Modal::Remote { ssh, .. }) = &mut self.modal {
                     *ssh = !*ssh;
                 }
             }
-            Action::GhEnterToken => self.open_input(
-                InputKind::GithubToken,
-                "GitHub token",
-                "Fine-grained or classic token with repo read access. Stored in the OS keychain only.",
-                String::new(),
-            ),
+            Action::SignIn(Provider::GitHub) => {
+                self.start_sign_in(Provider::GitHub, "github.com".into(), None)
+            }
+            Action::SignIn(Provider::GitLab) => {
+                let from_settings = matches!(self.modal, Some(Modal::Settings { .. }));
+                self.sign_in = Some(SignInFlow {
+                    provider: Provider::GitLab,
+                    host: String::new(),
+                    detecting: false,
+                    from_settings,
+                });
+                self.open_input(
+                    InputKind::GitlabHost,
+                    "Sign in to GitLab",
+                    "Your GitLab server's address, e.g. gitlab.example.com (gitlab.com works too). HTTPS only.",
+                    String::new(),
+                );
+            }
+            Action::SignOut(i) => {
+                if let Some(Modal::Settings {
+                    accounts: Some(list),
+                }) = &self.modal
+                    && let Some(s) = list.get(i)
+                {
+                    let account = s.account.clone();
+                    self.worker.run(Job::SignOut { account });
+                }
+            }
+            Action::PickAccount(i) => self.pick_account(i),
             Action::ChooseNoRepo(a) => {
                 self.state.no_repo_action = a;
                 self.save_state();
@@ -1955,13 +2145,6 @@ impl App {
                     cur,
                 );
             }
-            Action::DeleteToken => match github::delete_token() {
-                Ok(()) => {
-                    self.notify("Removed gitrust's token from the keychain", false);
-                    self.open_settings();
-                }
-                Err(e) => self.notify(e, true),
-            },
         }
     }
 
@@ -2049,6 +2232,7 @@ impl App {
         let Some(modal) = self.modal.clone() else {
             return;
         };
+        let modal_before_ok = modal.clone();
         match modal {
             Modal::Input { kind, input, .. } => {
                 let v = input.value.trim().to_string();
@@ -2124,14 +2308,19 @@ impl App {
                         }
                         self.open_settings();
                     }
-                    InputKind::GithubToken => {
+                    InputKind::GitlabHost => match accounts::normalize_host(&v) {
+                        Ok(host) => self.start_sign_in(Provider::GitLab, host, None),
+                        Err(e) => {
+                            self.notify(e, true);
+                            self.modal = Some(modal_before_ok);
+                        }
+                    },
+                    InputKind::Token { provider, host } => {
                         if v.is_empty() {
+                            self.sign_in = None;
                             return;
                         }
-                        let tx = self.bg_tx.clone();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(Bg::TokenSaved(github::save_token(&v)));
-                        });
+                        self.start_sign_in(provider, host, Some(v));
                     }
                 }
             }
@@ -2140,10 +2329,25 @@ impl App {
             } else {
                 Action::NoRepoBrowser
             }),
-            Modal::Github { state, .. } => match state {
-                GhState::Loaded { .. } => self.clone_selected_gh(),
-                GhState::NoToken | GhState::Error(_) => self.do_action(Action::GhEnterToken),
-                GhState::Loading => {}
+            Modal::Remote {
+                state,
+                accounts,
+                current,
+                ..
+            } => match state {
+                RemoteState::Loaded(_) => self.clone_selected_remote(),
+                RemoteState::NoAccount => self.do_action(Action::SignIn(Provider::GitHub)),
+                RemoteState::Error(_) => {
+                    let a = &accounts[current];
+                    let flow = SignInFlow {
+                        provider: a.provider,
+                        host: a.host.clone(),
+                        detecting: false,
+                        from_settings: false,
+                    };
+                    self.open_token_input(flow, None);
+                }
+                RemoteState::Loading => {}
             },
             Modal::BranchPicker { side, filter } => {
                 let list = self.filtered_branches();
@@ -2200,7 +2404,7 @@ impl App {
     fn modal_input(&mut self) -> Option<&mut TextInput> {
         match &mut self.modal {
             Some(Modal::Input { input, .. }) => Some(input),
-            Some(Modal::Github { filter, .. }) | Some(Modal::BranchPicker { filter, .. }) => {
+            Some(Modal::Remote { filter, .. }) | Some(Modal::BranchPicker { filter, .. }) => {
                 Some(filter)
             }
             _ => None,
@@ -2209,7 +2413,7 @@ impl App {
 
     fn modal_list_len(&self) -> usize {
         match &self.modal {
-            Some(Modal::Github { .. }) => self.filtered_gh().len(),
+            Some(Modal::Remote { .. }) => self.filtered_remote().len(),
             Some(Modal::BranchPicker { .. }) => self.filtered_branches().len(),
             Some(Modal::Stashes) => self.stashes().len(),
             Some(Modal::Rewrite) => self.rewrite.plan.as_ref().map_or(0, |p| p.items.len()),
@@ -2300,7 +2504,7 @@ impl App {
             KeyCode::Char('a') => self.do_action(Action::AddRepo),
             KeyCode::Char('s') => self.do_action(Action::ScanFolder),
             KeyCode::Char('c') => self.do_action(Action::CloneUrl),
-            KeyCode::Char('g') => self.do_action(Action::CloneGithub),
+            KeyCode::Char('g') => self.do_action(Action::CloneFromAccount),
             KeyCode::Char('d') | KeyCode::Delete => self.do_action(Action::RemoveRepo),
             KeyCode::Esc if self.repo.is_some() => self.screen = Screen::Repo,
             _ => {}
@@ -2581,8 +2785,18 @@ impl App {
             KeyCode::Down => return self.modal_sel.step(1, len),
             KeyCode::PageUp => return self.modal_sel.step(-10, len),
             KeyCode::PageDown => return self.modal_sel.step(10, len),
-            KeyCode::Tab if matches!(self.modal, Some(Modal::Github { .. })) => {
+            KeyCode::Tab if matches!(self.modal, Some(Modal::Remote { .. })) => {
                 return self.do_action(Action::GhToggleProtocol);
+            }
+            KeyCode::BackTab => {
+                if let Some(Modal::Remote {
+                    accounts, current, ..
+                }) = &self.modal
+                    && accounts.len() > 1
+                {
+                    let next = (current + 1) % accounts.len();
+                    return self.pick_account(next);
+                }
             }
             _ => {}
         }

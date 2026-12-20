@@ -36,7 +36,7 @@ pub(super) struct CompareState {
     selected_commit: Option<String>,
     diff: Option<FileDiff>,
     diff_gen: u64,
-    diff_loading: bool,
+    diff_loading: Option<Instant>,
     filter: String,
 }
 
@@ -143,7 +143,7 @@ impl GitrustApp {
         if generation != self.cmp.diff_gen {
             return;
         }
-        self.cmp.diff_loading = false;
+        self.cmp.diff_loading = None;
         match result {
             Ok(d) => self.cmp.diff = Some(d),
             Err(e) => {
@@ -169,7 +169,7 @@ impl GitrustApp {
             return;
         };
         self.cmp.diff_gen += 1;
-        self.cmp.diff_loading = true;
+        self.cmp.diff_loading = Some(Instant::now());
         self.worker.run(Job::CompareDiff {
             generation: self.cmp.diff_gen,
             repo,

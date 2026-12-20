@@ -42,6 +42,7 @@ enum Tab {
     #[default]
     Changes,
     History,
+    Compare,
 }
 
 const HISTORY_PAGE: usize = 500;
@@ -64,6 +65,7 @@ struct HistoryState {
 }
 
 mod accounts;
+mod compare;
 /// The "Edit unpushed commits" window: reorder, squash, reword, drop.
 #[derive(Default)]
 struct RewriteState {
@@ -130,6 +132,7 @@ enum BranchAction {
     Rebase(String),
     Rename(String),
     Delete(String),
+    Compare(String),
 }
 
 #[derive(Default)]
@@ -185,6 +188,7 @@ pub struct GitrustApp {
     acct: AccountsUi,
     rewrite: RewriteState,
     rename: RenameDialog,
+    cmp: compare::CompareState,
 }
 
 impl GitrustApp {
@@ -234,6 +238,7 @@ impl GitrustApp {
             },
             acct: AccountsUi::default(),
             rename: RenameDialog::default(),
+            cmp: compare::CompareState::default(),
         };
         // Allow `gitrust <path>` to open/add a repository directly.
         if let Some(arg) = std::env::args().nth(1) {
@@ -368,6 +373,7 @@ impl GitrustApp {
         self.popup = Popup::None;
         self.hist = HistoryState::default();
         self.rewrite = RewriteState::default();
+        self.cmp = compare::CompareState::default();
         self.amend = false;
         self.refresh();
     }
@@ -464,6 +470,7 @@ impl GitrustApp {
                         }
                         Err(e) => self.notify(e, true),
                     }
+                    self.compare_invalidate();
                     self.refresh();
                 }
                 Event::History { generation, result } => {
@@ -593,7 +600,10 @@ impl GitrustApp {
                 {
                     self.acct.repos = Some(result);
                 }
-                // Compare is only requested by the TUI so far.
+                Event::Compare { generation, result } => self.on_compare(generation, result),
+                Event::CompareDiff { generation, result } => {
+                    self.on_compare_diff(generation, result)
+                }
                 _ => {}
             }
         }
@@ -906,6 +916,16 @@ impl GitrustApp {
                                     action = Some(BranchAction::Rebase(b.name.clone()));
                                     ui.close();
                                 }
+                                if ui
+                                    .add_enabled(
+                                        other,
+                                        egui::Button::new(format!("Compare with {current_label}")),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(BranchAction::Compare(b.name.clone()));
+                                    ui.close();
+                                }
                                 if !b.is_remote {
                                     ui.separator();
                                     if ui
@@ -949,7 +969,7 @@ impl GitrustApp {
                 });
                 ui.label(
                     RichText::new(format!(
-                        "New branches start from {}. Right-click a branch to merge, rebase, rename or delete it.",
+                        "New branches start from {}. Right-click a branch to merge, rebase, compare, rename or delete it.",
                         snap.head_desc
                     ))
                     .small()
@@ -987,6 +1007,7 @@ impl GitrustApp {
                     }
                 }
                 BranchAction::Delete(name) => self.confirm = Some(Confirm::DeleteBranch(name)),
+                BranchAction::Compare(name) => self.open_compare(name),
             }
             return;
         }
@@ -1659,7 +1680,11 @@ impl GitrustApp {
         let n_changes = self.snapshot.as_ref().map_or(0, |s| s.changes.len());
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
         let mut x = bar.left() + 10.0;
-        for (tab, label) in [(Tab::Changes, "Changes"), (Tab::History, "History")] {
+        for (tab, label) in [
+            (Tab::Changes, "Changes"),
+            (Tab::History, "History"),
+            (Tab::Compare, "Compare"),
+        ] {
             let sel = self.tab == tab;
             let font = theme::semibold(theme::SIZE_BODY);
             let color = if sel { theme::TEXT } else { theme::TEXT_DIM };
@@ -2338,6 +2363,7 @@ impl eframe::App for GitrustApp {
                     match self.tab {
                         Tab::Changes => self.changes_panel(ui),
                         Tab::History => self.history_panel(ui),
+                        Tab::Compare => self.compare_panel(ui),
                     }
                 });
             egui::CentralPanel::default()
@@ -2345,6 +2371,7 @@ impl eframe::App for GitrustApp {
                 .show(ui, |ui| match self.tab {
                     Tab::Changes => self.diff_view(ui),
                     Tab::History => self.commit_view(ui),
+                    Tab::Compare => self.compare_view(ui),
                 });
         }
 

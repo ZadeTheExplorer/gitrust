@@ -927,6 +927,11 @@ impl App {
 
     // ------------------------------------------------------------- events
 
+    /// A git job is running or its result is waiting to be pumped.
+    pub fn jobs_active(&self) -> bool {
+        self.worker.is_active()
+    }
+
     /// Drains worker and background results. Returns true if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;

@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -517,6 +518,17 @@ pub struct Worker {
     tx: Sender<(Event, Option<JobTiming>)>,
     rx: Receiver<(Event, Option<JobTiming>)>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Jobs whose thread has not finished yet.
+    running: Arc<AtomicUsize>,
+}
+
+/// Decrements the running count when a job thread ends, even by panic.
+struct RunningGuard(Arc<AtomicUsize>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Worker {
@@ -528,7 +540,15 @@ impl Worker {
             tx,
             rx,
             wake: Arc::new(wake),
+            running: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// True while a job is running or a finished event has not been picked
+    /// up yet. A UI loop that blocks waiting for input (the TUI) should
+    /// only block briefly while this is true, or results sit unseen.
+    pub fn is_active(&self) -> bool {
+        self.running.load(Ordering::Acquire) > 0 || !self.rx.is_empty()
     }
 
     /// Next finished event, if any. Keep the [`Received`] alive until the
@@ -564,9 +584,12 @@ impl Worker {
         let wake = self.wake.clone();
         let queued = Instant::now();
         let log = logging::enabled().then(|| (job.name(), job.log_details()));
+        self.running.fetch_add(1, Ordering::AcqRel);
+        let running = RunningGuard(self.running.clone());
         thread::Builder::new()
             .name("gitrust-job".into())
             .spawn(move || {
+                let _running = running;
                 let started = Instant::now();
                 let send = |e: Event| {
                     let timing = match (&log, &e) {
@@ -743,5 +766,31 @@ impl Worker {
                 }
             })
             .expect("spawn worker thread");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_until_result_is_picked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Worker::new(|| {});
+        assert!(!w.is_active());
+        w.run(Job::Snapshot {
+            generation: 1,
+            repo: dir.path().to_path_buf(), // not a repo: an error is fine
+        });
+        assert!(w.is_active());
+        // Finished but not picked up: still active, so the UI keeps polling.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while w.running.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(w.is_active());
+        let (ev, _t) = w.try_recv().expect("snapshot event");
+        assert!(matches!(ev, Event::Snapshot { generation: 1, .. }));
+        assert!(!w.is_active());
     }
 }

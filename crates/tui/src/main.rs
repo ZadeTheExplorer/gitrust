@@ -139,7 +139,15 @@ fn run(term: &mut Term, app: &mut App) -> io::Result<()> {
             frames.frame(t.elapsed());
             dirty = false;
         }
-        if event::poll(Duration::from_millis(50))? {
+        // Crossterm's poll can't be woken by the worker, so while a job is
+        // in flight wait in short slices; otherwise its result would sit
+        // unseen until the 50 ms idle timeout (measured: ~49 ms per job).
+        let wait = if app.jobs_active() {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(50)
+        };
+        if event::poll(wait)? {
             // Handle everything queued before the next draw (fast wheel scrolls).
             loop {
                 match event::read()? {

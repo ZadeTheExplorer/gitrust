@@ -2,9 +2,8 @@
 //! every scrollable area a scroll region, so the mouse works everywhere the
 //! keyboard does.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use gitrust_core::accounts::{AccountStatus, Provider};
+use gitrust_core::branch_list::BranchRow;
 use gitrust_core::compare::Comparison;
 use gitrust_core::conflicts::{ConflictKind, ConflictState};
 use gitrust_core::filter::{KindFilter, PickFilter};
@@ -14,7 +13,7 @@ use gitrust_core::ide;
 use gitrust_core::partial::{Check, Selection};
 use gitrust_core::rebase::Action as PlanAction;
 use gitrust_core::state::{NoRepoAction, default_path};
-use gitrust_core::text::{plural, split_path};
+use gitrust_core::text::{ago, plural, split_path};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -178,25 +177,6 @@ fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '·' } else { c })
         .collect()
-}
-
-fn ago(t: i64) -> String {
-    if t <= 0 {
-        return "never".into();
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(t);
-    let s = (now - t).max(0);
-    match s {
-        0..60 => "just now".into(),
-        60..3600 => format!("{}m ago", s / 60),
-        3600..86_400 => format!("{}h ago", s / 3600),
-        86_400..2_592_000 => format!("{}d ago", s / 86_400),
-        2_592_000..31_536_000 => format!("{}mo ago", s / 2_592_000),
-        _ => format!("{}y ago", s / 31_536_000),
-    }
 }
 
 fn pane(title: impl Into<Line<'static>>, focused: bool) -> Block<'static> {
@@ -677,6 +657,7 @@ fn draw_status(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
         (_, Focus::ChangeFilter) => {
             " a m d r c kinds · i in · p partly · o out · 0 clear · Esc done "
         }
+        (_, Focus::BranchFilter) => " type to search · ↑ ↓ pick · Enter check out · Esc clear ",
         (Screen::Repos, _) => " Enter open · / filter · , settings · ? help · q quit ",
         (Screen::Repo, _) => match app.tab {
             Tab::Changes => {
@@ -1511,37 +1492,89 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .as_ref()
         .map(|s| s.branches.clone())
         .unwrap_or_default();
-    let block = pane(Line::styled(" Branches ", theme::title()), true);
+    let rows = app.branch_rows();
+    let shown = rows.iter().filter(|r| r.branch().is_some()).count();
+    let title = if app.branch_filter.value.is_empty() {
+        format!(" Branches {} ", branches.len())
+    } else {
+        format!(" Branches {shown} of {} ", branches.len())
+    };
+    let block = pane(Line::styled(title, theme::title()), true);
     let inner = block.inner(left);
     f.render_widget(block, left);
-    let w = inner.width as usize;
-    let rows: Vec<Line> = branches
+    let [search, list_area] =
+        Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+    input_field(
+        f,
+        cx,
+        Rect {
+            height: 1,
+            ..search
+        },
+        &app.branch_filter,
+        "/ search branches",
+        app.focus == Focus::BranchFilter,
+        false,
+        Some(Action::FocusBranchFilter),
+    );
+
+    // Name on the left, last commit time right-aligned, one space for the
+    // scroll bar.
+    let w = list_area.width as usize;
+    let when_w = 9;
+    let name_w = w.saturating_sub(2 + when_w + 1);
+    let lines: Vec<Line> = rows
         .iter()
-        .map(|b| {
-            let style = if b.is_head {
-                theme::title()
-            } else if b.is_remote {
-                theme::dim()
-            } else {
-                Style::default()
-            };
-            Line::from(vec![
-                Span::styled(if b.is_head { "● " } else { "  " }, theme::title()),
-                Span::styled(truncate(&clean(&b.name), w.saturating_sub(3)), style),
-            ])
+        .map(|row| match *row {
+            BranchRow::Header { section, count } => Line::from(vec![
+                Span::styled(section.label().to_uppercase(), theme::title()),
+                Span::styled(format!(" {count}"), theme::dim()),
+            ]),
+            BranchRow::Branch(i) => {
+                let b = &branches[i];
+                let style = if b.is_head {
+                    theme::title()
+                } else {
+                    Style::default()
+                };
+                let name = truncate_end(&clean(&b.name), name_w);
+                let when = b.commit_time.map(ago).unwrap_or_default();
+                Line::from(vec![
+                    Span::styled(if b.is_head { "● " } else { "  " }, theme::title()),
+                    Span::styled(format!("{name:<name_w$}"), style),
+                    Span::styled(format!("{when:>when_w$}"), theme::dim()),
+                ])
+            }
         })
         .collect();
+    if lines.is_empty() && !branches.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!("No branch matches “{}”", clean(&app.branch_filter.value)),
+                theme::dim(),
+            )),
+            Rect {
+                height: 1,
+                ..list_area
+            },
+        );
+    }
     let mut sel = app.branches_sel;
-    list(f, cx, inner, rows, &mut sel, ListId::Branches, true);
+    list(f, cx, list_area, lines, &mut sel, ListId::Branches, true);
     app.branches_sel = sel;
 
+    let selected = app.selected_branch();
     let block = pane(Line::styled(" Branch ", theme::title()), false);
     let inner = block.inner(right);
     f.render_widget(block, right);
-    let Some(b) = branches.get(app.branches_sel.selected) else {
+    let Some(b) = selected.as_ref() else {
         f.render_widget(
             Paragraph::new(Line::styled(
-                "No branches yet (make a first commit)",
+                if branches.is_empty() {
+                    "No branches yet (make a first commit)"
+                } else {
+                    "Pick a branch on the left"
+                },
                 theme::dim(),
             )),
             inner,
@@ -1562,8 +1595,17 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     if let Some(u) = &b.upstream {
         lines.push(Line::styled(format!("Tracks {u}"), theme::dim()));
     }
+    let mut when = Vec::new();
+    if let Some(t) = b.commit_time {
+        when.push(format!("Last commit {}", ago(t)));
+    }
     if b.is_head {
-        lines.push(Line::styled("Checked out", theme::title()));
+        when.push("checked out now".into());
+    } else if let Some(t) = b.last_checkout {
+        when.push(format!("checked out {}", ago(t)));
+    }
+    if !when.is_empty() {
+        lines.push(Line::styled(when.join(" · "), theme::dim()));
     }
     f.render_widget(Paragraph::new(lines), inner);
     let y = inner.y + 5;
@@ -3014,6 +3056,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 k("w", "view the repository on GitHub / GitLab in the browser"),
                 k("Enter", "open repo · check out branch · open file"),
                 k("n  F2  D", "Branches: new, rename, delete branch"),
+                k("/", "Branches: search (Esc clears)"),
                 k(
                     "m  R",
                     "Branches: merge into current / rebase current onto it",
@@ -3030,6 +3073,13 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 ),
                 k(",", "settings"),
                 k("q  Ctrl+C", "quit"),
+                Line::styled(
+                    match &app.log_dir {
+                        Some(d) => format!("Performance log: {}", d.display()),
+                        None => "Performance log: off".to_string(),
+                    },
+                    theme::dim(),
+                ),
             ];
             // Default-size terminals (30 rows) can't show it all: scroll.
             let view = Rect {

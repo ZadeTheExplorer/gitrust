@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme;
 use gitrust_core::accounts::{Account, AccountStatus, Provider, RemoteRepo};
+use gitrust_core::branch_list::{self, BranchRow};
 use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::conflicts::{ConflictKind, ConflictState};
 use gitrust_core::filter::{ChangeFilter, FilteredChanges, KindFilter, PickFilter};
@@ -17,9 +18,10 @@ use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot,
 };
 use gitrust_core::ide;
+use gitrust_core::logging::FrameStats;
 use gitrust_core::partial::{Check, Reload, Selection};
 use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
-use gitrust_core::text::{plural, split_path};
+use gitrust_core::text::{ago, plural, split_path};
 use gitrust_core::worker::{Event, Job, Op, Worker};
 
 const STORAGE_KEY: &str = "gitrust-state";
@@ -148,9 +150,20 @@ struct Toast {
     at: Instant,
 }
 
+/// Command-line inputs for [`GitrustApp::new`].
+pub struct Launch {
+    /// `gitrust <path>` opens/adds this repository.
+    pub repo: Option<String>,
+    /// Performance log folder (`None` = logging off).
+    pub log_dir: Option<PathBuf>,
+    pub log_error: Option<String>,
+}
+
 pub struct GitrustApp {
     persisted: Persisted,
     worker: Worker,
+    log_dir: Option<PathBuf>,
+    frames: FrameStats,
 
     snapshot: Option<Snapshot>,
     snap_gen: u64,
@@ -195,7 +208,7 @@ pub struct GitrustApp {
 }
 
 impl GitrustApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
         theme::apply(&cc.egui_ctx);
         let persisted: Persisted = cc
             .storage
@@ -207,6 +220,9 @@ impl GitrustApp {
                 let ctx = cc.egui_ctx.clone();
                 Worker::new(move || ctx.request_repaint())
             },
+            log_dir: launch.log_dir,
+            // Slow = over one 60 Hz frame; summary once a minute.
+            frames: FrameStats::new(Duration::from_millis(16), Duration::from_secs(60)),
             snapshot: None,
             snap_gen: 0,
             snap_inflight: false,
@@ -246,11 +262,14 @@ impl GitrustApp {
             cmp: compare::CompareState::default(),
         };
         // Allow `gitrust <path>` to open/add a repository directly.
-        if let Some(arg) = std::env::args().nth(1) {
+        if let Some(arg) = launch.repo {
             app.worker.run(Job::AddRepo {
                 path: PathBuf::from(arg),
                 init: false,
             });
+        }
+        if let Some(e) = launch.log_error {
+            app.notify(format!("Logging off: {e}"), true);
         }
         app.refresh();
         app
@@ -417,7 +436,7 @@ impl GitrustApp {
     }
 
     fn handle_events(&mut self) {
-        while let Ok(ev) = self.worker.rx.try_recv() {
+        while let Some((ev, _timing)) = self.worker.try_recv() {
             match ev {
                 Event::Snapshot { generation, result } => {
                     if generation != self.snap_gen {
@@ -874,7 +893,8 @@ impl GitrustApp {
         let Some(snap) = &self.snapshot else { return };
         let mut action: Option<BranchAction> = None;
         let mut create: Option<String> = None;
-        let filter = self.branch_filter.to_lowercase();
+        let rows = branch_list::branch_rows(&snap.branches, &self.branch_filter);
+        let enter_hint = !self.branch_filter.trim().is_empty();
         let current = snap.head_branch.clone();
         let current_label = current
             .clone()
@@ -886,104 +906,167 @@ impl GitrustApp {
             .collapsible(false)
             .fixed_pos(egui::pos2(self.crumb_x[1], 52.0))
             .show(ctx, |ui| {
-                ui.set_width(360.0);
+                ui.set_width(420.0);
                 let filter_box = ui.add(
                     egui::TextEdit::singleline(&mut self.branch_filter)
-                        .hint_text("Filter branches")
+                        .hint_text("Search branches")
                         .desired_width(f32::INFINITY),
                 );
                 // Keep focus in the filter unless a context menu is open.
                 if !egui::Popup::is_any_open(ctx) {
                     filter_box.request_focus();
                 }
-                ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for remote in [false, true] {
-                        let items: Vec<_> = snap
-                            .branches
-                            .iter()
-                            .filter(|b| b.is_remote == remote)
-                            .filter(|b| {
-                                filter.is_empty() || b.name.to_lowercase().contains(&filter)
-                            })
-                            .collect();
-                        if items.is_empty() {
-                            continue;
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(if remote { "REMOTE" } else { "LOCAL" })
-                                .small()
-                                .color(theme::TEXT_DIM),
+                // Enter in the search box checks out the top match.
+                let enter = !self.branch_filter.trim().is_empty()
+                    && ui.input(|i| i.key_pressed(Key::Enter));
+                let first = rows.iter().find_map(|r| r.branch());
+                if enter
+                    && let Some(b) = first.map(|i| &snap.branches[i])
+                    && !b.is_head
+                {
+                    action = Some(BranchAction::Checkout(b.name.clone(), b.is_remote));
+                }
+                if rows.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("No branch matches “{}”", self.branch_filter.trim()))
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+                let row_h = 24.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ScrollArea::vertical()
+                    .id_salt("branch_list")
+                    .max_height(420.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_h, rows.len(), |ui, range| {
+                    for row in &rows[range] {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), row_h),
+                            match row {
+                                BranchRow::Header { .. } => Sense::hover(),
+                                BranchRow::Branch(_) => Sense::click(),
+                            },
                         );
-                        for b in items {
-                            let text = if b.is_head {
-                                RichText::new(format!("✔ {}", b.name)).color(theme::ACCENT)
-                            } else {
-                                RichText::new(&b.name)
-                            };
-                            let mut r = ui.selectable_label(b.is_head, text);
-                            if let Some(up) = &b.upstream {
-                                r = r.on_hover_text(format!("tracks {up}"));
+                        let painter = ui.painter_at(rect);
+                        let b = match *row {
+                            BranchRow::Header { section, count } => {
+                                let t = painter.text(
+                                    egui::pos2(rect.left() + 4.0, rect.bottom() - 7.0),
+                                    Align2::LEFT_CENTER,
+                                    section.label().to_uppercase(),
+                                    theme::semibold(theme::SIZE_META),
+                                    theme::TEXT_DIM,
+                                );
+                                painter.text(
+                                    egui::pos2(t.right() + 6.0, t.center().y),
+                                    Align2::LEFT_CENTER,
+                                    count.to_string(),
+                                    FontId::proportional(theme::SIZE_META),
+                                    theme::TEXT_DIM,
+                                );
+                                continue;
                             }
-                            if r.clicked() && !b.is_head {
-                                action = Some(BranchAction::Checkout(b.name.clone(), b.is_remote));
-                            }
-                            r.context_menu(|ui| {
-                                let other = !b.is_head && current.is_some();
-                                if ui
-                                    .add_enabled(
-                                        other && idle,
-                                        egui::Button::new(format!("Merge into {current_label}")),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(BranchAction::Merge(b.name.clone()));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        other && idle,
-                                        egui::Button::new(format!(
-                                            "Rebase {current_label} onto this"
-                                        )),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(BranchAction::Rebase(b.name.clone()));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        other,
-                                        egui::Button::new(format!("Compare with {current_label}")),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(BranchAction::Compare(b.name.clone()));
-                                    ui.close();
-                                }
-                                if !b.is_remote {
-                                    ui.separator();
-                                    if ui
-                                        .add_enabled(self.busy.is_none(), egui::Button::new("Rename…"))
-                                        .clicked()
-                                    {
-                                        action = Some(BranchAction::Rename(b.name.clone()));
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !b.is_head && self.busy.is_none(),
-                                            egui::Button::new("Delete…"),
-                                        )
-                                        .clicked()
-                                    {
-                                        action = Some(BranchAction::Delete(b.name.clone()));
-                                        ui.close();
-                                    }
-                                }
-                            });
+                            BranchRow::Branch(i) => &snap.branches[i],
+                        };
+                        let top_match = enter_hint && first == row.branch();
+                        if resp.hovered() || top_match {
+                            painter.rect_filled(rect, 3.0, theme::SURFACE_HI);
                         }
+                        // Time first, so the name is clipped to what's left.
+                        let when = b.commit_time.map(ago).unwrap_or_default();
+                        let t = painter.text(
+                            egui::pos2(rect.right() - 6.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            when,
+                            FontId::proportional(theme::SIZE_META),
+                            theme::TEXT_DIM,
+                        );
+                        let name_rect = egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(t.left() - 10.0, rect.max.y),
+                        );
+                        let (mark, color) = if b.is_head {
+                            ("✔ ", theme::ACCENT)
+                        } else {
+                            ("", theme::TEXT)
+                        };
+                        painter.with_clip_rect(name_rect).text(
+                            egui::pos2(rect.left() + 8.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{mark}{}", b.name),
+                            FontId::proportional(theme::SIZE_BODY),
+                            color,
+                        );
+                        let mut tip = vec![b.name.clone()];
+                        if let Some(up) = &b.upstream {
+                            tip.push(format!("tracks {up}"));
+                        }
+                        if let Some(t) = b.commit_time {
+                            tip.push(format!("last commit {}", ago(t)));
+                        }
+                        if let Some(t) = b.last_checkout.filter(|_| !b.is_head) {
+                            tip.push(format!("checked out {}", ago(t)));
+                        }
+                        let r = resp.on_hover_text(tip.join("\n"));
+                        if r.clicked() && !b.is_head {
+                            action = Some(BranchAction::Checkout(b.name.clone(), b.is_remote));
+                        }
+                        r.context_menu(|ui| {
+                            let other = !b.is_head && current.is_some();
+                            if ui
+                                .add_enabled(
+                                    other && idle,
+                                    egui::Button::new(format!("Merge into {current_label}")),
+                                )
+                                .clicked()
+                            {
+                                action = Some(BranchAction::Merge(b.name.clone()));
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    other && idle,
+                                    egui::Button::new(format!(
+                                        "Rebase {current_label} onto this"
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                action = Some(BranchAction::Rebase(b.name.clone()));
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    other,
+                                    egui::Button::new(format!("Compare with {current_label}")),
+                                )
+                                .clicked()
+                            {
+                                action = Some(BranchAction::Compare(b.name.clone()));
+                                ui.close();
+                            }
+                            if !b.is_remote {
+                                ui.separator();
+                                if ui
+                                    .add_enabled(self.busy.is_none(), egui::Button::new("Rename…"))
+                                    .clicked()
+                                {
+                                    action = Some(BranchAction::Rename(b.name.clone()));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !b.is_head && self.busy.is_none(),
+                                        egui::Button::new("Delete…"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(BranchAction::Delete(b.name.clone()));
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
                 ui.separator();
@@ -1587,6 +1670,33 @@ impl GitrustApp {
                         .color(theme::TEXT_DIM),
                 );
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (text, hover) = match &self.log_dir {
+                    Some(d) => (
+                        "Logging",
+                        format!(
+                            "Performance log: {}\nClick to copy the folder path.",
+                            d.display()
+                        ),
+                    ),
+                    None => (
+                        "Logging off",
+                        "Turned off by --no-log or GITRUST_LOG=off.".into(),
+                    ),
+                };
+                let r = ui
+                    .add(
+                        egui::Label::new(RichText::new(text).small().color(theme::TEXT_DIM))
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(hover);
+                if r.clicked()
+                    && let Some(d) = self.log_dir.clone()
+                {
+                    ui.ctx().copy_text(d.display().to_string());
+                    self.notify("Copied log folder path", false);
+                }
+            });
         });
     }
 
@@ -2028,7 +2138,7 @@ impl GitrustApp {
                         FontId::proportional(theme::SIZE_BODY),
                         theme::TEXT,
                     );
-                    let meta = format!("{}, {}", c.author, relative_time(c.time));
+                    let meta = format!("{}, {}", c.author, ago(c.time));
                     let m = painter.text(
                         egui::pos2(x, rect.top() + 33.0),
                         Align2::LEFT_CENTER,
@@ -2456,7 +2566,11 @@ impl GitrustApp {
 }
 
 impl eframe::App for GitrustApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // CPU time of the previous frame: UI + tessellation + render submit.
+        if let Some(secs) = frame.info().cpu_usage {
+            self.frames.frame(Duration::from_secs_f32(secs.max(0.0)));
+        }
         self.handle_events();
 
         // Refresh when the window regains focus (the user may have edited
@@ -2684,25 +2798,6 @@ fn clip(s: &str, max: usize) -> String {
         out
     } else {
         s.to_string()
-    }
-}
-
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn relative_time(t: i64) -> String {
-    let d = (now_secs() - t).max(0);
-    match d {
-        0..60 => "just now".into(),
-        60..3600 => format!("{}m ago", d / 60),
-        3600..86_400 => format!("{}h ago", d / 3600),
-        86_400..2_592_000 => format!("{}d ago", d / 86_400),
-        2_592_000..31_536_000 => format!("{}mo ago", d / 2_592_000),
-        _ => format!("{}y ago", d / 31_536_000),
     }
 }
 
@@ -3059,8 +3154,6 @@ mod tests {
         assert_eq!(format_time(0), "1970-01-01 00:00 UTC");
         assert_eq!(format_time(951_782_400), "2000-02-29 00:00 UTC");
         assert_eq!(format_time(1_766_213_371), "2025-12-20 06:49 UTC");
-        assert_eq!(relative_time(now_secs() - 5), "just now");
-        assert_eq!(relative_time(now_secs() - 7200), "2h ago");
     }
 
     #[test]

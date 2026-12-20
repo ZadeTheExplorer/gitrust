@@ -828,7 +828,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         (push_label.as_str(), Action::Push, net(ahead > 0)),
         ("Open in IDE", Action::OpenIdeRepo, Btn::Normal),
         (
-            "View on web",
+            "Web",
             Action::OpenWeb,
             if has_web { Btn::Normal } else { Btn::Disabled },
         ),

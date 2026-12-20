@@ -252,7 +252,7 @@ fn view_on_web_opens_the_remote_page() {
     h.app.open_repo(root.clone());
     h.wait("snapshot", |a| a.snapshot.is_some());
     // No remote: the button is there but does nothing.
-    assert!(h.screen().contains("View on web"));
+    assert!(h.screen().lines().next().unwrap().contains(" Web "));
     h.typ("w");
     assert!(OPENED.lock().unwrap().is_empty());
 

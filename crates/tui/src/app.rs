@@ -8,7 +8,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use gitrust_core::compare::{self, Comparison};
-use gitrust_core::git_ops::{self, CommitInfo, FileDiff, LineKind, Snapshot, repo_name_from_url};
+use gitrust_core::git_ops::{
+    self, CommitInfo, FileChange, FileDiff, LineKind, Snapshot, StashInfo, repo_name_from_url,
+};
 use gitrust_core::github::{self, GhRepo, TokenSource};
 use gitrust_core::ide;
 use gitrust_core::scan::scan_for_repos;
@@ -63,6 +65,7 @@ pub enum ListId {
     Ahead,
     Behind,
     History,
+    HistoryFiles,
     Modal,
 }
 
@@ -71,6 +74,21 @@ pub enum ScrollId {
     List(ListId),
     Diff,
     CompareDiff,
+    HistoryDiff,
+}
+
+/// Which History column the arrow keys move in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistPane {
+    Commits,
+    Files,
+}
+
+/// A destructive step waiting for the user's OK.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Confirmed {
+    Discard(Vec<String>),
+    DropStash(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +107,7 @@ pub enum CompareView {
 pub enum Focus {
     None,
     Commit,
+    Description,
     RepoFilter,
 }
 
@@ -112,8 +131,17 @@ pub enum Action {
     ToggleFile(usize),
     ToggleAll,
     FocusCommit,
+    FocusDescription,
     FocusRepoFilter,
     Commit,
+    ToggleAmend,
+    Undo,
+    DiscardSelected,
+    DiscardAll,
+    Stash,
+    OpenStashes,
+    StashRestore(usize),
+    StashDrop(usize),
     // Repo browser
     OpenSelectedRepo,
     AddRepo,
@@ -200,6 +228,13 @@ pub enum Modal {
     Settings {
         token: Option<Option<TokenSource>>,
     },
+    Confirm {
+        title: String,
+        lines: Vec<String>,
+        ok: String,
+        then: Confirmed,
+    },
+    Stashes,
     Help,
 }
 
@@ -271,6 +306,8 @@ pub struct App {
     diff_for: Option<String>,
     pub diff_scroll: usize,
     pub commit_msg: TextInput,
+    pub commit_desc: TextInput,
+    pub amend: bool,
     pub branches_sel: Sel,
 
     // Compare
@@ -292,6 +329,15 @@ pub struct App {
     pub history: Option<Result<Vec<CommitInfo>, String>>,
     log_gen: u64,
     pub history_sel: Sel,
+    pub hist_pane: HistPane,
+    pub hist_files: Option<Result<Vec<FileChange>, String>>,
+    hist_files_gen: u64,
+    hist_files_for: Option<String>,
+    pub hist_files_sel: Sel,
+    pub hist_diff: Option<Result<FileDiff, String>>,
+    hist_diff_gen: u64,
+    hist_diff_for: Option<String>,
+    pub hist_diff_scroll: usize,
 
     pub busy: Option<Op>,
     pub progress: Option<String>,
@@ -362,6 +408,8 @@ impl App {
             diff_for: None,
             diff_scroll: 0,
             commit_msg: TextInput::default(),
+            commit_desc: TextInput::default(),
+            amend: false,
             branches_sel: Sel::default(),
             cmp_base: None,
             cmp_head: None,
@@ -379,6 +427,15 @@ impl App {
             history: None,
             log_gen: 0,
             history_sel: Sel::default(),
+            hist_pane: HistPane::Commits,
+            hist_files: None,
+            hist_files_gen: 0,
+            hist_files_for: None,
+            hist_files_sel: Sel::default(),
+            hist_diff: None,
+            hist_diff_gen: 0,
+            hist_diff_for: None,
+            hist_diff_scroll: 0,
             busy: None,
             progress: None,
             status: None,
@@ -468,7 +525,16 @@ impl App {
         self.cmp_diff = None;
         self.cmp_diff_for = None;
         self.history = None;
+        self.history_sel = Sel::default();
+        self.hist_pane = HistPane::Commits;
+        self.hist_files = None;
+        self.hist_files_for = None;
+        self.hist_files_sel = Sel::default();
+        self.hist_diff = None;
+        self.hist_diff_for = None;
         self.commit_msg.clear();
+        self.commit_desc.clear();
+        self.amend = false;
         self.snap_inflight = false;
         self.refresh_snapshot();
     }
@@ -592,6 +658,146 @@ impl App {
         });
     }
 
+    pub fn selected_commit(&self) -> Option<&CommitInfo> {
+        match &self.history {
+            Some(Ok(h)) => h.get(self.history_sel.selected),
+            _ => None,
+        }
+    }
+
+    /// Loads the changed files of the selected History commit.
+    fn request_hist_files(&mut self, force: bool) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let Some(id) = self.selected_commit().map(|c| c.id.clone()) else {
+            self.hist_files = None;
+            self.hist_files_for = None;
+            self.hist_diff = None;
+            self.hist_diff_for = None;
+            return;
+        };
+        if !force && self.hist_files_for.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if self.hist_files_for.as_deref() != Some(id.as_str()) {
+            self.hist_files = None;
+            self.hist_files_sel = Sel::default();
+            self.hist_diff = None;
+            self.hist_diff_for = None;
+        }
+        self.hist_files_for = Some(id.clone());
+        self.hist_files_gen += 1;
+        self.worker.run(Job::CommitFiles {
+            generation: self.hist_files_gen,
+            repo,
+            id,
+        });
+    }
+
+    pub fn selected_hist_file(&self) -> Option<&FileChange> {
+        match &self.hist_files {
+            Some(Ok(f)) => f.get(self.hist_files_sel.selected),
+            _ => None,
+        }
+    }
+
+    fn request_hist_diff(&mut self, force: bool) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let (Some(id), Some(file)) = (
+            self.hist_files_for.clone(),
+            self.selected_hist_file().map(|f| f.path.clone()),
+        ) else {
+            self.hist_diff = None;
+            self.hist_diff_for = None;
+            return;
+        };
+        let key = format!("{id}\0{file}");
+        if !force && self.hist_diff_for.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        if self.hist_diff_for.as_deref() != Some(key.as_str()) {
+            self.hist_diff_scroll = 0;
+        }
+        self.hist_diff_for = Some(key);
+        self.hist_diff_gen += 1;
+        self.worker.run(Job::CommitDiff {
+            generation: self.hist_diff_gen,
+            repo,
+            id,
+            file,
+        });
+    }
+
+    /// The HEAD commit can be amended or undone: it exists, is not on the
+    /// upstream yet, and no merge/rebase is in progress.
+    pub fn can_rewrite_head(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.head_oid.is_some() && !s.head_pushed && s.state_note.is_none())
+    }
+
+    pub fn stashes(&self) -> Vec<StashInfo> {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.stashes.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_message(&mut self, message: &str) {
+        let (summary, desc) = message.split_once('\n').unwrap_or((message, ""));
+        self.commit_msg = TextInput::new(summary.trim().to_string());
+        // The description box is one line; keep paragraphs readable.
+        let desc = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.commit_desc = TextInput::new(desc);
+    }
+
+    fn confirm(&mut self, title: &str, lines: Vec<String>, ok: &str, then: Confirmed) {
+        self.modal = Some(Modal::Confirm {
+            title: title.into(),
+            lines,
+            ok: ok.into(),
+            then,
+        });
+    }
+
+    fn confirm_discard(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            self.notify("No changes to discard", true);
+            return;
+        }
+        let mut lines = vec![format!(
+            "This permanently throws away your changes to {} file{}:",
+            paths.len(),
+            if paths.len() == 1 { "" } else { "s" }
+        )];
+        lines.extend(paths.iter().take(6).map(|p| format!("  {p}")));
+        if paths.len() > 6 {
+            lines.push(format!("  …and {} more", paths.len() - 6));
+        }
+        lines.push("New files are deleted. This cannot be undone.".into());
+        self.confirm(
+            "Discard changes?",
+            lines,
+            "Discard changes",
+            Confirmed::Discard(paths),
+        );
+    }
+
+    fn run_confirmed(&mut self, then: Confirmed) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        match then {
+            Confirmed::Discard(paths) => self.run_op(Op::Discard, Job::Discard { repo, paths }),
+            Confirmed::DropStash(index) => {
+                self.run_op(Op::StashDrop, Job::StashDrop { repo, index })
+            }
+        }
+    }
+
     fn run_op(&mut self, op: Op, job: Job) {
         if let Some(b) = self.busy {
             self.notify(format!("Busy: {}…", b.label()), true);
@@ -658,6 +864,9 @@ impl App {
                         }
                         self.snapshot = Some(snap);
                         self.snapshot_error = None;
+                        if self.amend && !self.can_rewrite_head() {
+                            self.amend = false;
+                        }
                         self.request_diff(true);
                         if head_changed && self.tab == Tab::Compare {
                             self.request_compare();
@@ -695,11 +904,42 @@ impl App {
                         self.history_sel.clamp(l.len());
                     }
                     self.history = Some(result);
+                    self.request_hist_files(false);
                 }
             }
             Event::Progress(p) => self.progress = Some(p),
-            // Desktop-only features (commit inspector, undo) for now.
-            Event::CommitFiles { .. } | Event::CommitDiff { .. } | Event::Undone(_) => {}
+            Event::CommitFiles { generation, result } => {
+                if generation == self.hist_files_gen {
+                    if let Ok(f) = &result {
+                        self.hist_files_sel.clamp(f.len());
+                    }
+                    self.hist_files = Some(result);
+                    self.request_hist_diff(true);
+                }
+            }
+            Event::CommitDiff { generation, result } => {
+                if generation == self.hist_diff_gen {
+                    self.hist_diff = Some(result);
+                }
+            }
+            Event::Undone(result) => {
+                self.busy = None;
+                self.progress = None;
+                match result {
+                    Ok(message) => {
+                        self.set_message(&message);
+                        self.amend = false;
+                        self.set_tab(Tab::Changes);
+                        self.notify(
+                            "Undid last commit. Its changes are back in your working tree.",
+                            false,
+                        );
+                    }
+                    Err(e) => self.notify(format!("Undo failed: {e}"), true),
+                }
+                self.snap_inflight = false;
+                self.refresh();
+            }
             Event::OpDone { op, result } => {
                 self.busy = None;
                 self.progress = None;
@@ -707,6 +947,8 @@ impl App {
                     Ok(msg) => {
                         if op == Op::Commit {
                             self.commit_msg.clear();
+                            self.commit_desc.clear();
+                            self.amend = false;
                             self.focus = Focus::None;
                         }
                         if op == Op::Checkout || op == Op::CreateBranch {
@@ -1000,6 +1242,16 @@ impl App {
                     }
                 }
             }
+            Tab::History => {
+                if let Some(f) = self.selected_hist_file().map(|f| f.path.clone()) {
+                    let p = repo.join(&f);
+                    if p.exists() {
+                        return self.open_in_editor(p, None);
+                    }
+                    self.notify(format!("{f} does not exist in the working tree"), true);
+                    return;
+                }
+            }
             Tab::Compare => {
                 if let Some(f) = self.selected_compare_file().map(|f| f.path.clone()) {
                     let p = repo.join(&f);
@@ -1083,8 +1335,86 @@ impl App {
                 }
             }
             Action::FocusCommit => self.focus = Focus::Commit,
+            Action::FocusDescription => self.focus = Focus::Description,
             Action::FocusRepoFilter => self.focus = Focus::RepoFilter,
             Action::Commit => self.commit(),
+            Action::ToggleAmend => {
+                if !self.amend && !self.can_rewrite_head() {
+                    self.notify(
+                        "The last commit is already pushed (or a merge is in progress); it can't be amended",
+                        true,
+                    );
+                    return;
+                }
+                self.amend = !self.amend;
+                if self.amend && self.commit_msg.value.trim().is_empty() {
+                    let msg = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.head_message.clone())
+                        .unwrap_or_default();
+                    self.set_message(&msg);
+                }
+            }
+            Action::Undo => {
+                let Some(repo) = self.repo.clone() else { return };
+                if !self.can_rewrite_head() {
+                    self.notify(
+                        "Nothing to undo: the last commit is already pushed (or there is none)",
+                        true,
+                    );
+                    return;
+                }
+                self.run_op(Op::Undo, Job::Undo { repo });
+            }
+            Action::DiscardSelected => {
+                if let Some(f) = self.selected_file().map(|f| f.path.clone()) {
+                    self.confirm_discard(vec![f]);
+                }
+            }
+            Action::DiscardAll => {
+                let all = self
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.changes.iter().map(|c| c.path.clone()).collect())
+                    .unwrap_or_default();
+                self.confirm_discard(all);
+            }
+            Action::Stash => {
+                let Some(repo) = self.repo.clone() else { return };
+                if self.snapshot.as_ref().is_some_and(|s| s.changes.is_empty()) {
+                    self.notify("No local changes to stash", true);
+                    return;
+                }
+                self.run_op(Op::Stash, Job::Stash { repo });
+            }
+            Action::OpenStashes => {
+                self.modal = Some(Modal::Stashes);
+                self.modal_sel = Sel::default();
+            }
+            Action::StashRestore(index) => {
+                let Some(repo) = self.repo.clone() else { return };
+                self.modal = None;
+                self.run_op(Op::StashPop, Job::StashPop { repo, index });
+            }
+            Action::StashDrop(index) => {
+                let label = self
+                    .stashes()
+                    .into_iter()
+                    .find(|s| s.index == index)
+                    .map(|s| s.message)
+                    .unwrap_or_default();
+                self.confirm(
+                    "Discard stash?",
+                    vec![
+                        "This permanently deletes the stashed changes:".into(),
+                        format!("  stash@{{{index}}}: {label}"),
+                    ],
+                    "Discard stash",
+                    Confirmed::DropStash(index),
+                );
+            }
+
             Action::OpenSelectedRepo => {
                 if let Some(r) = self.selected_repo() {
                     if r.path.exists() {
@@ -1271,7 +1601,16 @@ impl App {
             }
             ListId::Ahead => self.ahead_sel.set(i),
             ListId::Behind => self.behind_sel.set(i),
-            ListId::History => self.history_sel.set(i),
+            ListId::History => {
+                self.history_sel.set(i);
+                self.hist_pane = HistPane::Commits;
+                self.request_hist_files(false);
+            }
+            ListId::HistoryFiles => {
+                self.hist_files_sel.set(i);
+                self.hist_pane = HistPane::Files;
+                self.request_hist_diff(false);
+            }
             ListId::Modal => self.modal_sel.set(i),
         }
     }
@@ -1280,7 +1619,8 @@ impl App {
     fn activate(&mut self, list: ListId) {
         match list {
             ListId::Repos => self.do_action(Action::OpenSelectedRepo),
-            ListId::Files | ListId::CompareFiles => self.open_ide_selected(),
+            ListId::Files | ListId::CompareFiles | ListId::HistoryFiles => self.open_ide_selected(),
+            ListId::History => self.hist_pane = HistPane::Files,
             ListId::Branches => self.checkout_selected(),
             ListId::Modal => self.modal_ok(),
             _ => {}
@@ -1291,7 +1631,7 @@ impl App {
         let Some(repo) = self.repo.clone() else {
             return;
         };
-        let msg = self.commit_msg.value.trim().to_string();
+        let mut msg = self.commit_msg.value.trim().to_string();
         if msg.is_empty() {
             self.focus = Focus::Commit;
             self.notify("Write a commit summary first", true);
@@ -1308,9 +1648,14 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        if include.is_empty() {
+        if include.is_empty() && !self.amend {
             self.notify("No files selected to commit", true);
             return;
+        }
+        let desc = self.commit_desc.value.trim();
+        if !desc.is_empty() {
+            msg.push_str("\n\n");
+            msg.push_str(desc);
         }
         self.run_op(
             Op::Commit,
@@ -1318,7 +1663,7 @@ impl App {
                 repo,
                 include,
                 message: msg,
-                amend: false,
+                amend: self.amend,
             },
         );
     }
@@ -1428,6 +1773,15 @@ impl App {
                     self.request_compare();
                 }
             }
+            Modal::Confirm { then, .. } => {
+                self.modal = None;
+                self.run_confirmed(then);
+            }
+            Modal::Stashes => {
+                if let Some(s) = self.stashes().get(self.modal_sel.selected) {
+                    self.do_action(Action::StashRestore(s.index));
+                }
+            }
             Modal::Settings { .. } | Modal::Help => self.modal = None,
         }
     }
@@ -1440,6 +1794,8 @@ impl App {
             self.modal_sel.set(0);
         } else if self.focus == Focus::Commit {
             self.commit_msg.insert_str(s);
+        } else if self.focus == Focus::Description {
+            self.commit_desc.insert_str(s);
         } else if self.focus == Focus::RepoFilter {
             self.repo_filter.insert_str(s);
         }
@@ -1459,6 +1815,7 @@ impl App {
         match &self.modal {
             Some(Modal::Github { .. }) => self.filtered_gh().len(),
             Some(Modal::BranchPicker { .. }) => self.filtered_branches().len(),
+            Some(Modal::Stashes) => self.stashes().len(),
             _ => 0,
         }
     }
@@ -1476,12 +1833,24 @@ impl App {
             return self.on_modal_key(key);
         }
         match self.focus {
-            Focus::Commit => {
+            Focus::Commit | Focus::Description => {
+                let desc = self.focus == Focus::Description;
                 match key.code {
                     KeyCode::Esc => self.focus = Focus::None,
                     KeyCode::Enter => self.commit(),
+                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                        self.focus = if desc {
+                            Focus::Commit
+                        } else {
+                            Focus::Description
+                        };
+                    }
                     _ => {
-                        self.commit_msg.handle_key(key);
+                        if desc {
+                            self.commit_desc.handle_key(key);
+                        } else {
+                            self.commit_msg.handle_key(key);
+                        }
                     }
                 }
                 return;
@@ -1559,6 +1928,9 @@ impl App {
             KeyCode::Char('p') => return self.do_action(Action::Pull),
             KeyCode::Char('P') => return self.do_action(Action::Push),
             KeyCode::Char('b') | KeyCode::Esc => return self.do_action(Action::GoRepos),
+            KeyCode::Char('u') => return self.do_action(Action::Undo),
+            KeyCode::Char('S') => return self.do_action(Action::Stash),
+            KeyCode::Char('z') => return self.do_action(Action::OpenStashes),
             _ => {}
         }
         let page = self.diff_height.max(1) as isize;
@@ -1578,7 +1950,11 @@ impl App {
                         self.do_action(Action::ToggleFile(self.files_sel.selected))
                     }
                     KeyCode::Char('a') => self.do_action(Action::ToggleAll),
+                    KeyCode::Char('A') => self.do_action(Action::ToggleAmend),
                     KeyCode::Char('c') => self.focus = Focus::Commit,
+                    KeyCode::Char('d') => self.focus = Focus::Description,
+                    KeyCode::Char('x') | KeyCode::Delete => self.do_action(Action::DiscardSelected),
+                    KeyCode::Char('X') => self.do_action(Action::DiscardAll),
                     KeyCode::Enter => self.open_ide_selected(),
                     KeyCode::PageDown | KeyCode::Char('J') => self.scroll(ScrollId::Diff, page),
                     KeyCode::PageUp | KeyCode::Char('K') => self.scroll(ScrollId::Diff, -page),
@@ -1637,11 +2013,37 @@ impl App {
                     Some(Ok(h)) => h.len(),
                     _ => 0,
                 };
+                let nfiles = match &self.hist_files {
+                    Some(Ok(f)) => f.len(),
+                    _ => 0,
+                };
+                let step = |app: &mut App, d: isize| match app.hist_pane {
+                    HistPane::Commits => {
+                        app.history_sel.step(d, len);
+                        app.request_hist_files(false);
+                    }
+                    HistPane::Files => {
+                        app.hist_files_sel.step(d, nfiles);
+                        app.request_hist_diff(false);
+                    }
+                };
                 match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => self.history_sel.step(-1, len),
-                    KeyCode::Down | KeyCode::Char('j') => self.history_sel.step(1, len),
-                    KeyCode::PageUp => self.history_sel.step(-page, len),
-                    KeyCode::PageDown => self.history_sel.step(page, len),
+                    KeyCode::Up | KeyCode::Char('k') => step(self, -1),
+                    KeyCode::Down | KeyCode::Char('j') => step(self, 1),
+                    KeyCode::Home => step(self, -(len.max(nfiles) as isize)),
+                    KeyCode::End => step(self, len.max(nfiles) as isize),
+                    KeyCode::Left | KeyCode::Char('h') => self.hist_pane = HistPane::Commits,
+                    KeyCode::Right | KeyCode::Char('l') => self.hist_pane = HistPane::Files,
+                    KeyCode::Enter => match self.hist_pane {
+                        HistPane::Commits => self.hist_pane = HistPane::Files,
+                        HistPane::Files => self.open_ide_selected(),
+                    },
+                    KeyCode::PageDown | KeyCode::Char('J') => {
+                        self.scroll(ScrollId::HistoryDiff, page)
+                    }
+                    KeyCode::PageUp | KeyCode::Char('K') => {
+                        self.scroll(ScrollId::HistoryDiff, -page)
+                    }
                     _ => {}
                 }
             }
@@ -1654,6 +2056,14 @@ impl App {
             return;
         }
         let len = self.modal_list_len();
+        if matches!(self.modal, Some(Modal::Stashes))
+            && matches!(key.code, KeyCode::Char('d') | KeyCode::Delete)
+        {
+            if let Some(s) = self.stashes().get(self.modal_sel.selected) {
+                self.do_action(Action::StashDrop(s.index));
+            }
+            return;
+        }
         match key.code {
             KeyCode::Esc => return self.do_action(Action::ModalCancel),
             KeyCode::Enter => return self.modal_ok(),
@@ -1711,7 +2121,11 @@ impl App {
                 self.last_click = Some((action.clone(), now));
                 if !matches!(
                     action,
-                    Action::FocusCommit | Action::FocusRepoFilter | Action::Commit
+                    Action::FocusCommit
+                        | Action::FocusDescription
+                        | Action::FocusRepoFilter
+                        | Action::Commit
+                        | Action::ToggleAmend
                 ) {
                     self.focus = Focus::None;
                 }
@@ -1762,6 +2176,13 @@ impl App {
                 };
                 apply(&mut self.cmp_diff_scroll, n.saturating_sub(1));
             }
+            ScrollId::HistoryDiff => {
+                let n = match &self.hist_diff {
+                    Some(Ok(d)) => d.lines.len(),
+                    _ => 0,
+                };
+                apply(&mut self.hist_diff_scroll, n.saturating_sub(1));
+            }
             ScrollId::List(list) => {
                 let (sel, len) = match list {
                     ListId::Repos => (&mut self.repos_sel, self.state.repos.len()),
@@ -1788,6 +2209,13 @@ impl App {
                         &mut self.history_sel,
                         match &self.history {
                             Some(Ok(h)) => h.len(),
+                            _ => 0,
+                        },
+                    ),
+                    ListId::HistoryFiles => (
+                        &mut self.hist_files_sel,
+                        match &self.hist_files {
+                            Some(Ok(f)) => f.len(),
                             _ => 0,
                         },
                     ),

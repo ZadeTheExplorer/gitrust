@@ -5,13 +5,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::accounts::{self, Account, AccountStatus, Provider, RemoteRepo, TokenSource};
+use crate::branch_ops::{self, DeleteOutcome};
 use crate::compare::{self, Comparison};
+use crate::conflicts;
 use crate::git_ops::{self, CommitInfo, FileChange, FileDiff, Snapshot};
 use crate::partial::PartialFile;
+use crate::rebase::{self, RebasePlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -28,6 +32,14 @@ pub enum Op {
     StashPop,
     StashDrop,
     Clone,
+    RewriteCommits,
+    ContinueOp,
+    AbortOp,
+    MarkResolved,
+    Merge,
+    Rebase,
+    RenameBranch,
+    DeleteBranch,
 }
 
 impl Op {
@@ -46,6 +58,14 @@ impl Op {
             Op::StashPop => "Restoring stash",
             Op::StashDrop => "Discarding stash",
             Op::Clone => "Cloning",
+            Op::RewriteCommits => "Rewriting commits",
+            Op::ContinueOp => "Continuing",
+            Op::AbortOp => "Aborting",
+            Op::MarkResolved => "Marking resolved",
+            Op::Merge => "Merging",
+            Op::Rebase => "Rebasing",
+            Op::RenameBranch => "Renaming branch",
+            Op::DeleteBranch => "Deleting branch",
         }
     }
 
@@ -162,6 +182,50 @@ pub enum Job {
     RemoteRepos {
         account: Account,
     },
+    /// Unpushed commits for the squash / reorder / edit list.
+    LoadRebasePlan {
+        generation: u64,
+        repo: PathBuf,
+    },
+    RewriteCommits {
+        repo: PathBuf,
+        plan: RebasePlan,
+    },
+    /// Continue / abort whatever merge, rebase, cherry-pick or revert
+    /// stopped on conflicts.
+    ContinueOp {
+        repo: PathBuf,
+    },
+    AbortOp {
+        repo: PathBuf,
+    },
+    /// Stage one conflicted file as resolved (modify/delete conflicts).
+    MarkResolved {
+        repo: PathBuf,
+        path: String,
+    },
+    /// Merge `branch` (local or remote-tracking) into the current branch.
+    Merge {
+        repo: PathBuf,
+        branch: String,
+    },
+    /// Rebase the current branch onto `onto`.
+    Rebase {
+        repo: PathBuf,
+        onto: String,
+    },
+    RenameBranch {
+        repo: PathBuf,
+        old: String,
+        new: String,
+    },
+    /// Without `force`, an unmerged branch comes back as
+    /// [`DeleteOutcome::Unmerged`] so the UI can ask first.
+    DeleteBranch {
+        repo: PathBuf,
+        name: String,
+        force: bool,
+    },
 }
 
 pub enum Event {
@@ -209,6 +273,26 @@ pub enum Event {
         account: Account,
         result: accounts::Result<Vec<RemoteRepo>>,
     },
+    RebasePlan {
+        generation: u64,
+        result: git_ops::Result<RebasePlan>,
+    },
+    BranchDeleted(git_ops::Result<DeleteOutcome>),
+}
+
+/// Appends how long a heavier operation took to its success message, so
+/// slowdowns are visible in the status bar.
+fn timed(f: impl FnOnce() -> git_ops::Result<String>) -> git_ops::Result<String> {
+    let start = Instant::now();
+    f().map(|msg| format!("{msg} ({})", format_elapsed(start.elapsed().as_millis())))
+}
+
+pub fn format_elapsed(ms: u128) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    }
 }
 
 pub struct Worker {
@@ -371,6 +455,33 @@ impl Worker {
                         let result = accounts::list_repos(&account);
                         send(Event::RemoteRepos { account, result })
                     }
+                    Job::LoadRebasePlan { generation, repo } => send(Event::RebasePlan {
+                        generation,
+                        result: rebase::load_plan(&repo),
+                    }),
+                    Job::RewriteCommits { repo, plan } => {
+                        progress(format!("Rewriting {} commit(s)…", plan.items.len()));
+                        done(Op::RewriteCommits, rebase::run_plan(&repo, &plan))
+                    }
+                    Job::ContinueOp { repo } => done(Op::ContinueOp, conflicts::continue_op(&repo)),
+                    Job::AbortOp { repo } => done(Op::AbortOp, conflicts::abort_op(&repo)),
+                    Job::MarkResolved { repo, path } => {
+                        done(Op::MarkResolved, conflicts::mark_resolved(&repo, &path))
+                    }
+                    Job::Merge { repo, branch } => done(
+                        Op::Merge,
+                        timed(|| branch_ops::merge_branch(&repo, &branch)),
+                    ),
+                    Job::Rebase { repo, onto } => {
+                        done(Op::Rebase, timed(|| branch_ops::rebase_onto(&repo, &onto)))
+                    }
+                    Job::RenameBranch { repo, old, new } => done(
+                        Op::RenameBranch,
+                        branch_ops::rename_branch(&repo, &old, &new),
+                    ),
+                    Job::DeleteBranch { repo, name, force } => send(Event::BranchDeleted(
+                        branch_ops::delete_branch(&repo, &name, force),
+                    )),
                 }
             })
             .expect("spawn worker thread");

@@ -2,10 +2,13 @@
 //! Nothing in here depends on a UI toolkit.
 
 pub mod accounts;
+pub mod branch_ops;
 pub mod compare;
+pub mod conflicts;
 pub mod git_ops;
 pub mod ide;
 pub mod partial;
+pub mod rebase;
 pub mod scan;
 pub mod state;
 pub mod worker;

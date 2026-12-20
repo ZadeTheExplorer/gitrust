@@ -10,10 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme;
 use gitrust_core::accounts::{Account, AccountStatus, Provider, RemoteRepo};
+use gitrust_core::branch_ops::DeleteOutcome;
+use gitrust_core::conflicts::{ConflictKind, ConflictState};
 use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot,
 };
+use gitrust_core::ide;
 use gitrust_core::partial::{Check, Reload, Selection};
+use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
 use gitrust_core::worker::{Event, Job, Op, Worker};
 
 const STORAGE_KEY: &str = "gitrust-state";
@@ -59,6 +63,19 @@ struct HistoryState {
 }
 
 mod accounts;
+/// The "Edit unpushed commits" window: reorder, squash, reword, drop.
+#[derive(Default)]
+struct RewriteState {
+    open: bool,
+    loading: bool,
+    generation: u64,
+    /// Plan as loaded, for Reset and to tell whether anything changed.
+    original: Option<RebasePlan>,
+    plan: Option<RebasePlan>,
+    /// Row whose message is being edited.
+    editing: Option<usize>,
+    error: Option<String>,
+}
 
 #[derive(Default)]
 struct CloneDialog {
@@ -93,6 +110,31 @@ struct AccountsUi {
 enum Confirm {
     DiscardFiles(Vec<String>),
     DropStash(usize, String),
+    AbortOp(String),
+    /// Rebase the current branch onto this one.
+    Rebase {
+        onto: String,
+        current: String,
+        pushed: bool,
+    },
+    DeleteBranch(String),
+    /// Second ask: the branch has commits found nowhere else.
+    ForceDeleteBranch(String, usize),
+}
+
+/// A branch action picked from the branch list's context menu.
+enum BranchAction {
+    Checkout(String, bool),
+    Merge(String),
+    Rebase(String),
+    Rename(String),
+    Delete(String),
+}
+
+#[derive(Default)]
+struct RenameDialog {
+    old: Option<String>,
+    new: String,
 }
 
 struct Toast {
@@ -137,6 +179,8 @@ pub struct GitrustApp {
     amend: bool,
     clone: CloneDialog,
     acct: AccountsUi,
+    rewrite: RewriteState,
+    rename: RenameDialog,
 }
 
 impl GitrustApp {
@@ -176,6 +220,7 @@ impl GitrustApp {
             tab: Tab::Changes,
             hist: HistoryState::default(),
             amend: false,
+            rewrite: RewriteState::default(),
             clone: CloneDialog {
                 parent: std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
@@ -183,6 +228,7 @@ impl GitrustApp {
                 ..Default::default()
             },
             acct: AccountsUi::default(),
+            rename: RenameDialog::default(),
         };
         // Allow `gitrust <path>` to open/add a repository directly.
         if let Some(arg) = std::env::args().nth(1) {
@@ -316,6 +362,7 @@ impl GitrustApp {
         self.description.clear();
         self.popup = Popup::None;
         self.hist = HistoryState::default();
+        self.rewrite = RewriteState::default();
         self.amend = false;
         self.refresh();
     }
@@ -404,6 +451,9 @@ impl GitrustApp {
                                 self.summary.clear();
                                 self.description.clear();
                                 self.amend = false;
+                            }
+                            if op == Op::RewriteCommits {
+                                self.rewrite = RewriteState::default();
                             }
                             self.notify(msg, false);
                         }
@@ -499,6 +549,32 @@ impl GitrustApp {
                         }
                         Err(e) => self.notify(format!("Clone failed: {e}"), true),
                     }
+                }
+                Event::RebasePlan { generation, result } => {
+                    if generation != self.rewrite.generation {
+                        continue;
+                    }
+                    self.rewrite.loading = false;
+                    match result {
+                        Ok(plan) => {
+                            self.rewrite.original = Some(plan.clone());
+                            self.rewrite.plan = Some(plan);
+                            self.rewrite.error = None;
+                        }
+                        Err(e) => self.rewrite.error = Some(e),
+                    }
+                }
+                Event::BranchDeleted(result) => {
+                    self.busy = None;
+                    self.progress = None;
+                    match result {
+                        Ok(DeleteOutcome::Deleted(msg)) => self.notify(msg, false),
+                        Ok(DeleteOutcome::Unmerged { name, commits }) => {
+                            self.confirm = Some(Confirm::ForceDeleteBranch(name, commits));
+                        }
+                        Err(e) => self.notify(e, true),
+                    }
+                    self.refresh();
                 }
                 Event::RepoAdded(result) => match result {
                     Ok(path) => self.add_repo(path),
@@ -716,9 +792,14 @@ impl GitrustApp {
 
     fn branch_popup(&mut self, ctx: &egui::Context) {
         let Some(snap) = &self.snapshot else { return };
-        let mut checkout: Option<(String, bool)> = None;
+        let mut action: Option<BranchAction> = None;
         let mut create: Option<String> = None;
         let filter = self.branch_filter.to_lowercase();
+        let current = snap.head_branch.clone();
+        let current_label = current
+            .clone()
+            .unwrap_or_else(|| "the current branch".into());
+        let idle = self.busy.is_none() && snap.state_note.is_none();
         let resp = egui::Window::new("branches")
             .title_bar(false)
             .resizable(false)
@@ -726,12 +807,15 @@ impl GitrustApp {
             .fixed_pos(egui::pos2(270.0, 58.0))
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.add(
+                let filter_box = ui.add(
                     egui::TextEdit::singleline(&mut self.branch_filter)
                         .hint_text("Filter branches")
                         .desired_width(f32::INFINITY),
-                )
-                .request_focus();
+                );
+                // Keep focus in the filter unless a context menu is open.
+                if !egui::Popup::is_any_open(ctx) {
+                    filter_box.request_focus();
+                }
                 ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     for remote in [false, true] {
                         let items: Vec<_> = snap
@@ -762,8 +846,53 @@ impl GitrustApp {
                                 r = r.on_hover_text(format!("tracks {up}"));
                             }
                             if r.clicked() && !b.is_head {
-                                checkout = Some((b.name.clone(), b.is_remote));
+                                action = Some(BranchAction::Checkout(b.name.clone(), b.is_remote));
                             }
+                            r.context_menu(|ui| {
+                                let other = !b.is_head && current.is_some();
+                                if ui
+                                    .add_enabled(
+                                        other && idle,
+                                        egui::Button::new(format!("Merge into {current_label}")),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(BranchAction::Merge(b.name.clone()));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        other && idle,
+                                        egui::Button::new(format!(
+                                            "Rebase {current_label} onto this"
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(BranchAction::Rebase(b.name.clone()));
+                                    ui.close();
+                                }
+                                if !b.is_remote {
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(self.busy.is_none(), egui::Button::new("Rename…"))
+                                        .clicked()
+                                    {
+                                        action = Some(BranchAction::Rename(b.name.clone()));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !b.is_head && self.busy.is_none(),
+                                            egui::Button::new("Delete…"),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(BranchAction::Delete(b.name.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                     }
                 });
@@ -785,23 +914,47 @@ impl GitrustApp {
                     }
                 });
                 ui.label(
-                    RichText::new(format!("New branches start from {}", snap.head_desc))
-                        .small()
-                        .color(theme::TEXT_DIM),
+                    RichText::new(format!(
+                        "New branches start from {}. Right-click a branch to merge, rebase, rename or delete it.",
+                        snap.head_desc
+                    ))
+                    .small()
+                    .color(theme::TEXT_DIM),
                 );
             });
 
+        let pushed = snap.head_pushed && snap.upstream.is_some();
         let repo = self.current_repo().map(Path::to_path_buf);
-        if let (Some((name, is_remote)), Some(repo)) = (checkout, repo.clone()) {
+        if let (Some(action), Some(repo)) = (action, repo.clone()) {
             self.popup = Popup::None;
-            self.start_op(
-                Op::Checkout,
-                Job::Checkout {
-                    repo,
-                    name,
-                    is_remote,
-                },
-            );
+            match action {
+                BranchAction::Checkout(name, is_remote) => self.start_op(
+                    Op::Checkout,
+                    Job::Checkout {
+                        repo,
+                        name,
+                        is_remote,
+                    },
+                ),
+                BranchAction::Merge(branch) => {
+                    self.start_op(Op::Merge, Job::Merge { repo, branch })
+                }
+                BranchAction::Rebase(onto) => {
+                    self.confirm = Some(Confirm::Rebase {
+                        onto,
+                        current: current_label,
+                        pushed,
+                    })
+                }
+                BranchAction::Rename(old) => {
+                    self.rename = RenameDialog {
+                        new: old.clone(),
+                        old: Some(old),
+                    }
+                }
+                BranchAction::Delete(name) => self.confirm = Some(Confirm::DeleteBranch(name)),
+            }
+            return;
         }
         if let (Some(name), Some(repo)) = (create, repo) {
             self.popup = Popup::None;
@@ -811,8 +964,47 @@ impl GitrustApp {
         if let Some(r) = resp
             && r.response.clicked_elsewhere()
             && pointer_below_toolbar(ctx)
+            && !egui::Popup::is_any_open(ctx)
         {
             self.popup = Popup::None;
+        }
+    }
+
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(old) = self.rename.old.clone() else {
+            return;
+        };
+        let mut go = false;
+        let mut close = false;
+        egui::Window::new("Rename branch")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!("New name for {old}:"));
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut self.rename.new).desired_width(280.0));
+                r.request_focus();
+                let valid = !self.rename.new.trim().is_empty() && self.rename.new.trim() != old;
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && valid {
+                    go = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go && let Some(repo) = self.current_repo().map(Path::to_path_buf) {
+            let new = self.rename.new.trim().to_string();
+            self.rename = RenameDialog::default();
+            self.start_op(Op::RenameBranch, Job::RenameBranch { repo, old, new });
+        } else if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.rename = RenameDialog::default();
         }
     }
 
@@ -1226,6 +1418,48 @@ impl GitrustApp {
                 ],
                 "Discard stash",
             ),
+            Confirm::AbortOp(op) => (
+                "Abort?",
+                vec![format!(
+                    "This stops the {} and puts the branch back where it was. Conflict resolutions made so far are lost.",
+                    op.to_lowercase()
+                )],
+                "Abort",
+            ),
+            Confirm::Rebase {
+                onto,
+                current,
+                pushed,
+            } => (
+                "Rebase branch?",
+                {
+                    let mut v = vec![format!(
+                        "Replay the commits of {current} on top of {onto}. This rewrites them."
+                    )];
+                    if *pushed {
+                        v.push(format!(
+                            "{current} is already pushed, so you will have to force push afterwards."
+                        ));
+                    }
+                    v
+                },
+                "Rebase",
+            ),
+            Confirm::DeleteBranch(name) => (
+                "Delete branch?",
+                vec![format!(
+                    "Delete the local branch {name}? Its remote branch, if any, is kept."
+                )],
+                "Delete",
+            ),
+            Confirm::ForceDeleteBranch(name, commits) => (
+                "Delete unmerged branch?",
+                vec![format!(
+                    "{name} has {commits} commit{} that are not on the current branch or its upstream. Deleting it loses them.",
+                    if *commits == 1 { "" } else { "s" }
+                )],
+                "Delete anyway",
+            ),
         };
         let mut close = false;
         let mut go = false;
@@ -1268,6 +1502,26 @@ impl GitrustApp {
                 Confirm::DropStash(index, _) => {
                     self.start_op(Op::StashDrop, Job::StashDrop { repo, index })
                 }
+                Confirm::AbortOp(_) => self.start_op(Op::AbortOp, Job::AbortOp { repo }),
+                Confirm::Rebase { onto, .. } => {
+                    self.start_op(Op::Rebase, Job::Rebase { repo, onto })
+                }
+                Confirm::DeleteBranch(name) => self.start_op(
+                    Op::DeleteBranch,
+                    Job::DeleteBranch {
+                        repo,
+                        name,
+                        force: false,
+                    },
+                ),
+                Confirm::ForceDeleteBranch(name, _) => self.start_op(
+                    Op::DeleteBranch,
+                    Job::DeleteBranch {
+                        repo,
+                        name,
+                        force: true,
+                    },
+                ),
             }
         }
         if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -1436,6 +1690,31 @@ impl GitrustApp {
                     }
                 });
         }
+        let can_rewrite = self.snapshot.as_ref().is_some_and(|s| {
+            s.head_branch.is_some() && s.state_note.is_none() && s.head_oid.is_some()
+        });
+        Panel::top("history_tools")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(0, 6)),
+            )
+            .show(ui, |ui| {
+                if ui
+                    .add_enabled(
+                        can_rewrite && self.busy.is_none(),
+                        egui::Button::new("Squash, reorder or edit unpushed commits…")
+                            .min_size(vec2(ui.available_width(), 26.0)),
+                    )
+                    .on_disabled_hover_text(
+                        "Needs a checked-out branch with no merge or rebase in progress",
+                    )
+                    .clicked()
+                {
+                    self.open_rewrite();
+                }
+            });
         if self.hist.commits.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
@@ -1526,6 +1805,270 @@ impl GitrustApp {
         if load_more {
             self.hist.limit += HISTORY_PAGE;
             self.load_history();
+        }
+    }
+
+    fn open_rewrite(&mut self) {
+        let Some(repo) = self.current_repo().map(Path::to_path_buf) else {
+            return;
+        };
+        self.rewrite = RewriteState {
+            open: true,
+            loading: true,
+            generation: self.rewrite.generation + 1,
+            ..Default::default()
+        };
+        self.worker.run(Job::LoadRebasePlan {
+            generation: self.rewrite.generation,
+            repo,
+        });
+    }
+
+    /// Merge / rebase / cherry-pick stopped on conflicts: list the files,
+    /// open each in the IDE, continue or abort. Shown above both tabs.
+    fn conflict_panel(&mut self, ui: &mut Ui, state: &ConflictState) {
+        let repo = self.current_repo().map(Path::to_path_buf);
+        let unresolved = state.unresolved();
+        egui::Frame::new()
+            .fill(theme::SURFACE)
+            .stroke(Stroke::new(1.0, theme::CONFLICT))
+            .corner_radius(4.0)
+            .inner_margin(8.0)
+            .outer_margin(egui::Margin::symmetric(0, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = if state.files.is_empty() {
+                    format!("{} paused", state.op.label())
+                } else if unresolved == 0 {
+                    format!("{}: all conflicts resolved", state.op.label())
+                } else {
+                    format!("{}: {unresolved} conflicted file(s)", state.op.label())
+                };
+                ui.label(RichText::new(title).strong().color(theme::CONFLICT));
+                if unresolved > 0 {
+                    ui.label(
+                        RichText::new("Fix them in your editor, save, then Continue.")
+                            .small()
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+                ScrollArea::vertical()
+                    .id_salt("conflict_files")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for f in &state.files {
+                            ui.horizontal(|ui| {
+                                let (mark, color) = if f.resolved {
+                                    ("✔", theme::ADDED)
+                                } else {
+                                    ("!", theme::CONFLICT)
+                                };
+                                ui.label(RichText::new(mark).strong().color(color));
+                                ui.label(RichText::new(clip(&f.path, 40)).monospace().small())
+                                    .on_hover_text(&f.path);
+                                if f.kind == ConflictKind::DeletedByOne {
+                                    ui.label(RichText::new("deleted on one side").small().color(theme::TEXT_DIM));
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !f.resolved
+                                        && ui
+                                            .add_enabled(self.busy.is_none(), egui::Button::new("Mark resolved").small())
+                                            .on_hover_text("Keep the file as it is now in your work tree (or deleted, if you deleted it)")
+                                            .clicked()
+                                        && let Some(r) = repo.clone()
+                                    {
+                                        self.start_op(
+                                            Op::MarkResolved,
+                                            Job::MarkResolved { repo: r, path: f.path.clone() },
+                                        );
+                                    }
+                                    if ui.small_button("Open").on_hover_text("Open in your editor").clicked()
+                                        && let Some(r) = &repo
+                                    {
+                                        let launch = ide::plan(None, &r.join(&f.path), None);
+                                        match ide::spawn_detached(launch) {
+                                            Ok(m) => self.notify(m, false),
+                                            Err(e) => self.notify(e, true),
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let idle = self.busy.is_none();
+                    if ui
+                        .add_enabled(
+                            idle && unresolved == 0,
+                            egui::Button::new(RichText::new("Continue").color(Color32::BLACK))
+                                .fill(theme::ACCENT),
+                        )
+                        .on_disabled_hover_text("Resolve every file first")
+                        .clicked()
+                        && let Some(r) = repo.clone()
+                    {
+                        self.start_op(Op::ContinueOp, Job::ContinueOp { repo: r });
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("Abort")).clicked() {
+                        self.confirm = Some(Confirm::AbortOp(state.op.label().to_string()));
+                    }
+                    if ui.small_button("⟳").on_hover_text("Re-check files (F5)").clicked() {
+                        self.refresh();
+                    }
+                });
+            });
+    }
+
+    fn rewrite_window(&mut self, ctx: &egui::Context) {
+        if !self.rewrite.open {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut reset = false;
+        let busy = self.busy == Some(Op::RewriteCommits);
+        egui::Window::new("Squash, reorder or edit commits")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(620.0, 520.0))
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                if self.rewrite.loading {
+                    ui.spinner();
+                    return;
+                }
+                if let Some(e) = &self.rewrite.error {
+                    ui.colored_label(theme::REMOVED, e);
+                    return;
+                }
+                let st = &mut self.rewrite;
+                let (Some(plan), Some(original)) = (st.plan.as_mut(), st.original.as_ref()) else {
+                    return;
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{} unpushed commit(s) on {}, oldest first. Squash folds into the kept commit above. Loaded in {} ms.",
+                        plan.items.len(),
+                        plan.branch,
+                        plan.load_ms
+                    ))
+                    .small()
+                    .color(theme::TEXT_DIM),
+                );
+                if let Some(note) = &plan.limit_note {
+                    ui.label(RichText::new(note).small().color(theme::MODIFIED));
+                }
+                ui.separator();
+                let mut action: Option<(usize, PlanAction)> = None;
+                let mut mv: Option<(usize, bool)> = None;
+                let n = plan.items.len();
+                let footer_h = 70.0;
+                ScrollArea::vertical()
+                    .id_salt("rewrite_list")
+                    .max_height((ui.available_height() - footer_h).max(120.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for idx in 0..n {
+                            let item = &mut plan.items[idx];
+                            let dim = item.action != PlanAction::Pick;
+                            ui.horizontal(|ui| {
+                                for a in [PlanAction::Pick, PlanAction::Squash, PlanAction::Drop] {
+                                    if ui
+                                        .selectable_label(item.action == a, a.label())
+                                        .clicked()
+                                        && item.action != a
+                                    {
+                                        action = Some((idx, a));
+                                    }
+                                }
+                                if ui.add_enabled(idx > 0, egui::Button::new("↑").small()).clicked() {
+                                    mv = Some((idx, true));
+                                }
+                                if ui.add_enabled(idx + 1 < n, egui::Button::new("↓").small()).clicked() {
+                                    mv = Some((idx, false));
+                                }
+                                ui.label(RichText::new(item.short_id()).monospace().color(theme::TEXT_DIM));
+                                let mut text = RichText::new(clip(item.summary(), 60));
+                                if dim {
+                                    text = text.color(theme::TEXT_DIM);
+                                }
+                                if item.action == PlanAction::Drop {
+                                    text = text.strikethrough();
+                                }
+                                if item.message != item.original && item.action == PlanAction::Pick {
+                                    text = text.color(theme::ACCENT);
+                                }
+                                let r = ui.add(egui::Label::new(text).sense(Sense::click()))
+                                    .on_hover_text("Click to edit the message");
+                                if r.clicked() && item.action == PlanAction::Pick {
+                                    st.editing = if st.editing == Some(idx) { None } else { Some(idx) };
+                                }
+                            });
+                            if st.editing == Some(idx) && item.action == PlanAction::Pick {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut item.message)
+                                        .desired_rows(4)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            }
+                        }
+                    });
+                if let Some((idx, a)) = action {
+                    match a {
+                        PlanAction::Squash => plan.squash(idx),
+                        other => plan.items[idx].action = other,
+                    }
+                }
+                if let Some((idx, up)) = mv
+                    && let Some(to) = plan.move_item(idx, up)
+                    && st.editing == Some(idx)
+                {
+                    st.editing = Some(to);
+                }
+                ui.separator();
+                let invalid = plan.validate().err();
+                let noop = plan.is_noop(original);
+                if let Some(e) = &invalid {
+                    ui.colored_label(theme::REMOVED, e);
+                } else {
+                    ui.label(
+                        RichText::new("Rewrites these commits. Uncommitted changes are stashed and put back.")
+                            .small()
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    let label = if busy { "Rewriting…" } else { "Apply" };
+                    if ui
+                        .add_enabled(
+                            invalid.is_none() && !noop && self.busy.is_none(),
+                            egui::Button::new(RichText::new(label).color(Color32::BLACK)).fill(theme::ACCENT),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.add_enabled(!noop, egui::Button::new("Reset")).clicked() {
+                        reset = true;
+                    }
+                });
+            });
+        if reset {
+            self.rewrite.plan = self.rewrite.original.clone();
+            self.rewrite.editing = None;
+        }
+        if apply
+            && let (Some(repo), Some(plan)) = (
+                self.current_repo().map(Path::to_path_buf),
+                self.rewrite.plan.clone(),
+            )
+        {
+            self.start_op(Op::RewriteCommits, Job::RewriteCommits { repo, plan });
+        }
+        if !open && !busy {
+            self.rewrite = RewriteState::default();
         }
     }
 
@@ -1721,6 +2264,10 @@ impl eframe::App for GitrustApp {
                         .inner_margin(egui::Margin::symmetric(6, 0)),
                 )
                 .show(ui, |ui| {
+                    if let Some(state) = self.snapshot.as_ref().and_then(|s| s.in_progress.clone())
+                    {
+                        self.conflict_panel(ui, &state);
+                    }
                     self.tab_bar(ui);
                     match self.tab {
                         Tab::Changes => self.changes_panel(ui),
@@ -1741,8 +2288,10 @@ impl eframe::App for GitrustApp {
             Popup::None => {}
         }
         self.confirm_dialog(&ctx);
+        self.rename_dialog(&ctx);
         self.clone_dialog(&ctx);
         self.accounts_window(&ctx);
+        self.rewrite_window(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

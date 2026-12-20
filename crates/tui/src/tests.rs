@@ -560,6 +560,135 @@ fn undo_amend_discard_and_stash() {
     });
 }
 
+fn log_subjects(root: &Path) -> Vec<String> {
+    let r = git2::Repository::open(root).unwrap();
+    let mut w = r.revwalk().unwrap();
+    w.push_head().unwrap();
+    let mut out: Vec<String> = w
+        .map(|o| {
+            r.find_commit(o.unwrap())
+                .unwrap()
+                .summary()
+                .unwrap()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+#[test]
+fn rewrite_squash_reword_and_reorder_from_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    for (f, m) in [("b.txt", "add b"), ("c.txt", "add c"), ("d.txt", "add d")] {
+        fs::write(root.join(f), "x\n").unwrap();
+        commit(&root, &[f.into()], m, false).unwrap();
+    }
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::History));
+    h.click(|a| *a == Action::OpenRewrite);
+    h.wait("plan", |a| a.rewrite.plan.is_some());
+    let s = h.screen();
+    assert!(s.contains("4 unpushed commit(s)"), "{s}");
+    // Rows (oldest first): base, add b, add c, add d.
+    h.click(|a| *a == Action::RewriteSet(2, gitrust_core::rebase::Action::Squash));
+    // Reword "add b" with the keyboard.
+    h.click(|a| *a == Action::Select(ListId::Modal, 1));
+    h.typ("r");
+    assert!(h.app.rewrite.reword.is_some());
+    for _ in 0..10 {
+        h.app
+            .on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    h.typ("b and c");
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(h.app.rewrite.reword.is_none());
+    // Move "add d" above everything else but base.
+    h.click(|a| *a == Action::Select(ListId::Modal, 3));
+    h.typ("KK");
+    h.click(|a| *a == Action::RewriteApply);
+    h.wait("rewritten", |a| a.modal.is_none() && a.busy.is_none());
+    assert_eq!(log_subjects(&root), ["base commit", "add d", "b and c"]);
+    assert!(root.join("c.txt").exists());
+}
+
+#[test]
+fn rewrite_conflict_shows_files_and_abort_restores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    for v in ["one", "two"] {
+        fs::write(root.join("a.txt"), format!("{v}\n")).unwrap();
+        commit(&root, &["a.txt".into()], v, false).unwrap();
+    }
+    let before = log_subjects(&root);
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::History));
+    h.typ("i");
+    h.wait("plan", |a| a.rewrite.plan.is_some());
+    h.click(|a| *a == Action::RewriteMove(2, true));
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    h.wait("conflict", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.in_progress.as_ref().is_some_and(|c| !c.files.is_empty()))
+    });
+    let s = h.screen();
+    assert!(s.contains("Rebase: 1 conflicted file(s)"), "{s}");
+    assert!(s.contains("a.txt"), "{s}");
+    // Continue is disabled while markers remain; F6 explains why.
+    assert!(!h.app.hits.iter().any(|(_, a)| *a == Action::ContinueOp));
+    h.click(|a| *a == Action::AbortOp);
+    assert!(matches!(h.app.modal, Some(Modal::Confirm { .. })));
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("aborted", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.in_progress.is_none())
+    });
+    assert_eq!(log_subjects(&root), before);
+}
+
+#[test]
+fn modify_delete_conflict_mark_resolved_then_continue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    fs::write(root.join("n.txt"), "a\n").unwrap();
+    commit(&root, &["n.txt".into()], "add n", false).unwrap();
+    fs::write(root.join("n.txt"), "b\n").unwrap();
+    commit(&root, &["n.txt".into()], "edit n", false).unwrap();
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::History));
+    h.typ("i");
+    h.wait("plan", |a| a.rewrite.plan.is_some());
+    h.click(|a| *a == Action::RewriteSet(1, gitrust_core::rebase::Action::Drop));
+    h.click(|a| *a == Action::RewriteApply);
+    h.wait("conflict", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.in_progress.is_some())
+    });
+    assert!(h.screen().contains("deleted on one side"));
+    h.click(|a| *a == Action::MarkResolved(0));
+    h.wait("resolved", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.in_progress.as_ref().is_some_and(|c| c.files.is_empty()))
+    });
+    h.click(|a| *a == Action::ContinueOp);
+    h.wait("done", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.in_progress.is_none())
+    });
+    assert_eq!(log_subjects(&root), ["base commit", "edit n"]);
+}
+
 fn to_html(buf: &ratatui::buffer::Buffer) -> String {
     use ratatui::style::Color;
     let hex = |c: Color, d: &str| match c {
@@ -678,6 +807,161 @@ fn dump_screens() {
     h.app.modal = None;
     h.click(|a| *a == Action::GoRepos);
     shot(&mut h, "repos");
+
+    h.app.open_repo(root.clone());
+    h.wait("snap", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::History));
+    h.typ("i");
+    h.wait("plan", |a| a.rewrite.plan.is_some());
+    h.click(|a| *a == Action::RewriteMove(2, true));
+    shot(&mut h, "rewrite");
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    h.wait("conflict", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.in_progress.is_some())
+    });
+    h.click(|a| *a == Action::SetTab(Tab::Changes));
+    h.wait("diff", |a| a.diff.is_some());
+    shot(&mut h, "conflict");
+    gitrust_core::conflicts::abort_op(&root).unwrap();
+}
+
+#[test]
+fn branch_merge_rebase_rename_and_delete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    let main = git2::Repository::open(&root)
+        .unwrap()
+        .head()
+        .unwrap()
+        .shorthand()
+        .unwrap()
+        .to_string();
+    // feature gets its own commit; main moves on too.
+    create_branch(&root, "feature", true).unwrap();
+    fs::write(root.join("f.txt"), "feature\n").unwrap();
+    commit(&root, &["f.txt".into()], "feature work", false).unwrap();
+    git_ops::checkout_branch(&root, &main, false).unwrap();
+    fs::write(root.join("m.txt"), "main\n").unwrap();
+    commit(&root, &["m.txt".into()], "main work", false).unwrap();
+
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::Branches));
+    let pos = |h: &Harness, name: &str| {
+        h.app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .branches
+            .iter()
+            .position(|b| b.name == name)
+            .unwrap()
+    };
+    let head_parents = || {
+        git2::Repository::open(&root)
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .parent_count()
+    };
+
+    // Check out feature and rebase it onto main (asks first).
+    let i = pos(&h, "feature");
+    h.app.branches_sel.set(i); // a second click would be a double-click
+    h.click(|a| *a == Action::CheckoutSelected);
+    h.wait("on feature", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.head_branch.as_deref() == Some("feature"))
+    });
+    let i = pos(&h, &main);
+    h.app.branches_sel.set(i);
+    h.click(|a| *a == Action::RebaseSelected);
+    assert!(h.screen().contains("Rebase branch?"));
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("rebase", |a| a.busy.is_none());
+    assert!(root.join("m.txt").exists() && root.join("f.txt").exists());
+    assert_eq!(head_parents(), 1, "rebase keeps history linear");
+
+    // Back on main, merge feature with the m key: fast-forward.
+    let i = pos(&h, &main);
+    h.app.branches_sel.set(i);
+    h.click(|a| *a == Action::CheckoutSelected);
+    h.wait("on main", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.head_branch.as_deref() == Some(main.as_str()))
+    });
+    let i = pos(&h, "feature");
+    h.app.branches_sel.set(i);
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    h.wait("merge", |a| a.busy.is_none());
+    assert!(root.join("f.txt").exists(), "feature merged into main");
+    let status = h
+        .app
+        .status
+        .as_ref()
+        .map(|s| s.0.clone())
+        .unwrap_or_default();
+    assert!(
+        status.contains("Fast-forwarded") && status.contains(" ms)"),
+        "{status}"
+    );
+
+    // Rename feature (F2) to topic.
+    let i = pos(&h, "feature");
+    h.app.branches_sel.set(i);
+    h.app
+        .on_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    assert!(matches!(h.app.modal, Some(Modal::Input { .. })));
+    for _ in 0.."feature".len() {
+        h.app
+            .on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    h.typ("topic");
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    h.wait("rename", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.branches.iter().any(|b| b.name == "topic"))
+    });
+
+    // An unmerged branch: Delete asks, then asks again before losing commits.
+    create_branch(&root, "scratch", true).unwrap();
+    fs::write(root.join("s.txt"), "s\n").unwrap();
+    commit(&root, &["s.txt".into()], "scratch work", false).unwrap();
+    git_ops::checkout_branch(&root, &main, false).unwrap();
+    h.app.do_action(Action::Refresh);
+    h.wait("scratch listed", |a| {
+        a.snapshot
+            .as_ref()
+            .is_some_and(|s| s.branches.iter().any(|b| b.name == "scratch"))
+    });
+    let i = pos(&h, "scratch");
+    h.app.branches_sel.set(i);
+    h.click(|a| *a == Action::DeleteSelected);
+    assert!(h.screen().contains("Delete branch?"));
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("unmerged ask", |a| {
+        a.busy.is_none()
+            && matches!(&a.modal, Some(Modal::Confirm { title, .. }) if title.contains("unmerged"))
+    });
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("deleted", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| !s.branches.iter().any(|b| b.name == "scratch"))
+    });
 }
 
 fn key(h: &mut Harness, code: KeyCode) {

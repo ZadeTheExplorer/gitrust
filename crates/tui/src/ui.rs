@@ -19,8 +19,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    Action, App, CompareView, Focus, GhState, ListId, Modal, Screen, ScrollId, Sel, Side, Tab,
-    display_path,
+    Action, App, CompareView, Focus, GhState, HistPane, ListId, Modal, Screen, ScrollId, Sel, Side,
+    Tab, display_path,
 };
 use crate::input::TextInput;
 use crate::theme;
@@ -415,10 +415,18 @@ fn draw_status(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
         area,
     );
     let hints = match (app.screen, app.focus) {
-        (_, Focus::Commit) => " Enter commit · Esc cancel ",
+        (_, Focus::Commit | Focus::Description) => {
+            " Enter commit · Tab summary/description · Esc cancel "
+        }
         (_, Focus::RepoFilter) => " type to filter · Enter open · Esc clear ",
         (Screen::Repos, _) => " Enter open · / filter · , settings · ? help · q quit ",
-        (Screen::Repo, _) => " 1-4 tabs · r refresh · e open in IDE · b repos · ? help · q quit ",
+        (Screen::Repo, _) => match app.tab {
+            Tab::Changes => {
+                " c commit · x discard · S stash · z stashes · A amend · u undo · ? help · q quit "
+            }
+            Tab::History => " ← → commits/files · J K scroll diff · u undo · ? help · q quit ",
+            _ => " 1-4 tabs · r refresh · e open in IDE · b repos · ? help · q quit ",
+        },
     };
     let hint_w = hints.chars().count() as u16;
     let left_w = area.width.saturating_sub(hint_w + 1);
@@ -746,7 +754,7 @@ fn split_lr(area: Rect) -> [Rect; 2] {
 fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let [left, right] = split_lr(area);
     let [files_area, commit_area] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).areas(left);
+        Layout::vertical([Constraint::Min(4), Constraint::Length(6)]).areas(left);
 
     let changes = app
         .snapshot
@@ -766,8 +774,26 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     if inner.height == 0 {
         return;
     }
-    let [head, rows_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let [head, rows_area, actions] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let n_stash = app.snapshot.as_ref().map_or(0, |s| s.stashes.len());
+    let idle = app.busy.is_none();
+    let has = !changes.is_empty();
+    let en = |b: bool| if b { Btn::Normal } else { Btn::Disabled };
+    let stash_label = format!("Stashes ({n_stash})");
+    let mut items = vec![
+        ("Stash", Action::Stash, en(has && idle)),
+        ("Discard…", Action::DiscardSelected, en(has && idle)),
+        ("Discard all…", Action::DiscardAll, en(has && idle)),
+    ];
+    if n_stash > 0 {
+        items.insert(1, (stash_label.as_str(), Action::OpenStashes, Btn::Normal));
+    }
+    cx.buttons(f, actions, &items, false);
     let all = if included == changes.len() && !changes.is_empty() {
         "[x]"
     } else if included == 0 {
@@ -831,42 +857,109 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .as_ref()
         .and_then(|s| s.head_branch.clone())
         .unwrap_or_else(|| "HEAD".into());
-    let focused = app.focus == Focus::Commit;
-    let block = pane(
-        Line::styled(format!(" Commit to {} ", clean(&branch)), theme::accent()),
-        focused,
-    );
+    let focused = matches!(app.focus, Focus::Commit | Focus::Description);
+    let title = if app.amend {
+        " Amend last commit ".to_string()
+    } else {
+        format!(" Commit to {} ", clean(&branch))
+    };
+    let block = pane(Line::styled(title, theme::accent()), focused);
     let inner = block.inner(commit_area);
     f.render_widget(block, commit_area);
-    if inner.height >= 2 {
-        let field = Rect { height: 1, ..inner };
+    if inner.height >= 4 {
         input_field(
             f,
             cx,
-            field,
+            row(inner, 0),
             &app.commit_msg,
             "Summary (click or press c)",
-            focused,
+            app.focus == Focus::Commit,
             false,
             Some(Action::FocusCommit),
         );
-        let label = format!(
-            "Commit {included} file{}",
-            if included == 1 { "" } else { "s" }
+        input_field(
+            f,
+            cx,
+            row(inner, 1),
+            &app.commit_desc,
+            "Description (optional, press d)",
+            app.focus == Focus::Description,
+            false,
+            Some(Action::FocusDescription),
         );
-        let kind = if included > 0 && !app.commit_msg.value.trim().is_empty() && app.busy.is_none()
-        {
-            Btn::Primary
+        let can_rewrite = app.can_rewrite_head();
+        let opts = row(inner, 2);
+        if can_rewrite {
+            let check = format!(
+                "{} Amend last commit",
+                if app.amend { "[x]" } else { "[ ]" }
+            );
+            let w = check.chars().count() as u16;
+            let r = Rect {
+                width: w.min(opts.width),
+                ..opts
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    check,
+                    if app.amend {
+                        theme::accent()
+                    } else {
+                        theme::dim()
+                    },
+                )),
+                r,
+            );
+            cx.hit(r, Action::ToggleAmend);
+            cx.buttons(
+                f,
+                Rect {
+                    x: opts.x + w + 2,
+                    width: opts.width.saturating_sub(w + 2),
+                    ..opts
+                },
+                &[(
+                    "Undo last commit",
+                    Action::Undo,
+                    if app.busy.is_none() {
+                        Btn::Normal
+                    } else {
+                        Btn::Disabled
+                    },
+                )],
+                false,
+            );
+        } else if app.snapshot.as_ref().is_some_and(|s| s.head_pushed) {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "Last commit is pushed (no amend/undo)",
+                    theme::dim(),
+                )),
+                opts,
+            );
+        }
+        let label = if app.amend {
+            if included > 0 {
+                format!(
+                    "Amend (+{included} file{})",
+                    if included == 1 { "" } else { "s" }
+                )
+            } else {
+                "Amend last commit".to_string()
+            }
         } else {
-            Btn::Normal
+            format!(
+                "Commit {included} file{}",
+                if included == 1 { "" } else { "s" }
+            )
         };
+        let ready = (included > 0 || app.amend)
+            && !app.commit_msg.value.trim().is_empty()
+            && app.busy.is_none();
+        let kind = if ready { Btn::Primary } else { Btn::Normal };
         cx.buttons(
             f,
-            Rect {
-                y: inner.y + 1,
-                height: 1,
-                ..inner
-            },
+            row(inner, 3),
             &[
                 (label.as_str(), Action::Commit, kind),
                 ("Open file in IDE", Action::OpenIdeSelected, Btn::Normal),
@@ -1299,28 +1392,214 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
 }
 
 fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
-    let block = pane(Line::styled(" History ", theme::accent()), true);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    match &app.history {
-        None => f.render_widget(
-            Paragraph::new(Line::styled("Loading…", theme::dim())),
-            inner,
-        ),
-        Some(Err(e)) => f.render_widget(
-            Paragraph::new(Line::styled(clean(e), theme::error())),
-            inner,
-        ),
-        Some(Ok(h)) if h.is_empty() => f.render_widget(
-            Paragraph::new(Line::styled("No commits yet", theme::dim())),
-            inner,
-        ),
-        Some(Ok(h)) => {
-            let rows = commit_rows(h, inner.width as usize);
-            let mut sel = app.history_sel;
-            list(f, cx, inner, rows, &mut sel, ListId::History, true);
-            app.history_sel = sel;
+    let [left, right] = split_lr(area);
+    let commits_active = app.hist_pane == HistPane::Commits;
+    let block = pane(Line::styled(" History ", theme::accent()), commits_active);
+    let inner = block.inner(left);
+    f.render_widget(block, left);
+    let commits = match &app.history {
+        None => {
+            f.render_widget(
+                Paragraph::new(Line::styled("Loading…", theme::dim())),
+                inner,
+            );
+            return;
         }
+        Some(Err(e)) => {
+            f.render_widget(
+                Paragraph::new(Line::styled(clean(e), theme::error())),
+                inner,
+            );
+            return;
+        }
+        Some(Ok(h)) if h.is_empty() => {
+            f.render_widget(
+                Paragraph::new(Line::styled("No commits yet", theme::dim())),
+                inner,
+            );
+            return;
+        }
+        Some(Ok(h)) => h,
+    };
+    let w = inner.width as usize;
+    let rows: Vec<Line> = commits
+        .iter()
+        .map(|c| {
+            let when = ago(c.time);
+            let sum_w = w.saturating_sub(9 + when.chars().count() + 1);
+            Line::from(vec![
+                Span::styled(format!("{} ", &c.id[..7.min(c.id.len())]), theme::accent()),
+                Span::raw(format!(
+                    "{:<sum_w$} ",
+                    truncate_end(&clean(&c.summary), sum_w)
+                )),
+                Span::styled(when, theme::dim()),
+            ])
+        })
+        .collect();
+    let mut sel = app.history_sel;
+    list(
+        f,
+        cx,
+        inner,
+        rows,
+        &mut sel,
+        ListId::History,
+        commits_active,
+    );
+    app.history_sel = sel;
+
+    let Some(c) = app.selected_commit().cloned() else {
+        return;
+    };
+    let nfiles = match &app.hist_files {
+        Some(Ok(f)) => f.len(),
+        _ => 1,
+    };
+    let body: Vec<&str> = c
+        .message
+        .lines()
+        .skip(1)
+        .map(str::trim_end)
+        .skip_while(|l| l.trim().is_empty())
+        .collect();
+    let body_rows = body.len().min(4) as u16;
+    // Details (summary, author, body, buttons) + file list, then the diff.
+    let top_h = (5 + body_rows + nfiles.min(12) as u16 + 2)
+        .min(right.height.saturating_mul(55) / 100)
+        .max(8.min(right.height));
+    let [top, bottom] =
+        Layout::vertical([Constraint::Length(top_h), Constraint::Min(1)]).areas(right);
+    let files_active = app.hist_pane == HistPane::Files;
+    let block = pane(
+        Line::styled(
+            format!(" Commit {} ", &c.id[..8.min(c.id.len())]),
+            theme::accent(),
+        ),
+        files_active,
+    );
+    let inner = block.inner(top);
+    f.render_widget(block, top);
+    if inner.height == 0 {
+        return;
+    }
+    let mut lines = vec![
+        Line::styled(clean(&c.summary), theme::bold()),
+        Line::from(vec![
+            Span::styled(clean(&c.author), Style::default().fg(theme::TEXT)),
+            Span::styled(format!(" <{}>", clean(&c.email)), theme::dim()),
+            Span::styled(format!(" · {}", ago(c.time)), theme::dim()),
+            Span::styled(
+                if c.parents > 1 { " · merge" } else { "" },
+                Style::default().fg(theme::RENAMED),
+            ),
+        ]),
+    ];
+    for l in body.iter().take(body_rows as usize) {
+        lines.push(Line::styled(clean(l), theme::dim()));
+    }
+    if body.len() > body_rows as usize {
+        lines.push(Line::styled("…", theme::dim()));
+    }
+    let head_rows = lines.len() as u16;
+    f.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            height: head_rows.min(inner.height),
+            ..inner
+        },
+    );
+    let is_head = app.snapshot.as_ref().and_then(|s| s.head_oid.as_deref()) == Some(c.id.as_str());
+    let btn_y = inner.y + head_rows;
+    if btn_y < inner.y + inner.height {
+        let mut items = vec![("Open file in IDE", Action::OpenIdeSelected, Btn::Normal)];
+        if is_head && app.can_rewrite_head() {
+            items.insert(
+                0,
+                (
+                    "Undo this commit",
+                    Action::Undo,
+                    if app.busy.is_none() {
+                        Btn::Normal
+                    } else {
+                        Btn::Disabled
+                    },
+                ),
+            );
+        }
+        cx.buttons(f, Rect::new(inner.x, btn_y, inner.width, 1), &items, false);
+    }
+    let files_area = Rect {
+        y: btn_y + 1,
+        height: (inner.y + inner.height).saturating_sub(btn_y + 1),
+        ..inner
+    };
+    if files_area.height > 0 {
+        match &app.hist_files {
+            None => f.render_widget(
+                Paragraph::new(Line::styled("Loading files…", theme::dim())),
+                files_area,
+            ),
+            Some(Err(e)) => f.render_widget(
+                Paragraph::new(Line::styled(clean(e), theme::error())),
+                files_area,
+            ),
+            Some(Ok(files)) if files.is_empty() => f.render_widget(
+                Paragraph::new(Line::styled("No file changes", theme::dim())),
+                files_area,
+            ),
+            Some(Ok(files)) => {
+                let w = files_area.width as usize;
+                let rows: Vec<Line> = files
+                    .iter()
+                    .map(|fc| {
+                        Line::from(vec![
+                            Span::styled(
+                                format!("{} ", fc.kind.letter()),
+                                Style::default()
+                                    .fg(theme::kind_color(fc.kind))
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(truncate(&clean(&fc.path), w.saturating_sub(3))),
+                        ])
+                    })
+                    .collect();
+                let mut sel = app.hist_files_sel;
+                list(
+                    f,
+                    cx,
+                    files_area,
+                    rows,
+                    &mut sel,
+                    ListId::HistoryFiles,
+                    files_active,
+                );
+                app.hist_files_sel = sel;
+            }
+        }
+    }
+    let h = diff_view(
+        f,
+        cx,
+        bottom,
+        app.hist_diff.as_ref(),
+        &mut app.hist_diff_scroll,
+        ScrollId::HistoryDiff,
+        "Select a file to see what this commit changed",
+    );
+    app.diff_height = h;
+}
+
+/// Like `truncate` but keeps the start (for commit summaries).
+fn truncate_end(s: &str, w: usize) -> String {
+    if s.chars().count() <= w {
+        s.to_string()
+    } else if w == 0 {
+        String::new()
+    } else {
+        let mut t: String = s.chars().take(w - 1).collect();
+        t.push('…');
+        t
     }
 }
 
@@ -1815,8 +2094,108 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 false,
             );
         }
+        Modal::Confirm {
+            title, lines, ok, ..
+        } => {
+            let h = lines.len() as u16 + 5;
+            let b = centered(area, 76, h);
+            let inner = modal_box(f, b, &title);
+            let text: Vec<Line> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    if i == 0 {
+                        Line::styled(clean(l), theme::bold())
+                    } else {
+                        Line::styled(clean(l), theme::dim())
+                    }
+                })
+                .collect();
+            f.render_widget(Paragraph::new(text), inner);
+            cx.buttons(
+                f,
+                row(inner, inner.height.saturating_sub(1)),
+                &[
+                    (ok.as_str(), Action::ModalOk, Btn::Primary),
+                    ("Cancel", Action::ModalCancel, Btn::Normal),
+                ],
+                false,
+            );
+        }
+        Modal::Stashes => {
+            let stashes = app.stashes();
+            let b = centered(area, 84, (stashes.len() as u16 + 7).clamp(9, 24));
+            let inner = modal_box(f, b, "Stashed changes");
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    "Restore puts the changes back in your working tree and removes the stash.",
+                    theme::dim(),
+                )),
+                row(inner, 0),
+            );
+            let list_area = Rect {
+                y: inner.y + 2,
+                height: inner.height.saturating_sub(4),
+                ..inner
+            };
+            if stashes.is_empty() {
+                f.render_widget(
+                    Paragraph::new(Line::styled("No stashes", theme::dim())),
+                    list_area,
+                );
+            } else {
+                let w = list_area.width as usize;
+                let rows: Vec<Line> = stashes
+                    .iter()
+                    .map(|s| {
+                        let tag = format!("stash@{{{}}} ", s.index);
+                        let mw = w.saturating_sub(tag.chars().count());
+                        Line::from(vec![
+                            Span::styled(tag, theme::accent()),
+                            Span::raw(truncate_end(&clean(&s.message), mw)),
+                        ])
+                    })
+                    .collect();
+                let mut sel = app.modal_sel;
+                list(f, cx, list_area, rows, &mut sel, ListId::Modal, true);
+                app.modal_sel = sel;
+            }
+            let picked = stashes.get(app.modal_sel.selected).map(|s| s.index);
+            let en = |b: bool| if b { Btn::Normal } else { Btn::Disabled };
+            cx.buttons(
+                f,
+                row(inner, inner.height.saturating_sub(1)),
+                &[
+                    (
+                        "Restore",
+                        Action::StashRestore(picked.unwrap_or(0)),
+                        if picked.is_some() && app.busy.is_none() {
+                            Btn::Primary
+                        } else {
+                            Btn::Disabled
+                        },
+                    ),
+                    (
+                        "Discard…",
+                        Action::StashDrop(picked.unwrap_or(0)),
+                        en(picked.is_some() && app.busy.is_none()),
+                    ),
+                    ("Close", Action::ModalCancel, Btn::Normal),
+                ],
+                false,
+            );
+            let hint = "Enter restore · d discard · Esc close";
+            let hw = hint.chars().count() as u16;
+            let r = row(inner, inner.height.saturating_sub(1));
+            if r.width > hw + 40 {
+                f.render_widget(
+                    Paragraph::new(Span::styled(hint, theme::dim())),
+                    Rect::new(r.x + r.width - hw, r.y, hw, 1),
+                );
+            }
+        }
         Modal::Help => {
-            let b = centered(area, 78, 28);
+            let b = centered(area, 78, 34);
             let inner = modal_box(f, b, "gitrust TUI: mouse and keys");
             let k = |key: &str, what: &str| {
                 Line::from(vec![
@@ -1834,7 +2213,17 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 k("↑ ↓ j k", "move selection"),
                 k("PgUp PgDn J K", "scroll the diff"),
                 k("space / a", "include file in commit / toggle all"),
-                k("c", "write commit summary (Enter commits)"),
+                k("c  d", "write commit summary / description (Enter commits)"),
+                k(
+                    "A  u",
+                    "amend last commit / undo last commit (unpushed only)",
+                ),
+                k("x  X", "discard selected file / all changes (asks first)"),
+                k(
+                    "S  z",
+                    "stash all changes / list stashes (restore, discard)",
+                ),
+                k("← → h l", "History: move between commits and their files"),
                 k("f  p  P", "fetch, pull, push"),
                 k("r  F5", "refresh"),
                 k("e  /  E", "open selected file / repo in your IDE"),

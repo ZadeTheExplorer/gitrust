@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::app::{Action, App, ListId, Modal, Screen, Side, Tab};
+use crate::app::{Action, App, HistPane, ListId, Modal, Screen, Side, Tab};
 use crate::ui;
 
 fn repo(dir: &Path) -> PathBuf {
@@ -322,6 +322,164 @@ fn repo_browser_import_and_clone_by_url() {
 }
 
 /// Renders the buffer as HTML with colours (for README screenshots).
+#[test]
+fn history_inspector_shows_commit_files_and_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    fs::write(root.join("a.txt"), "1\nTWO\n3\n").unwrap();
+    fs::write(root.join("b.txt"), "bee\n").unwrap();
+    commit(
+        &root,
+        &["a.txt".into(), "b.txt".into()],
+        "second commit\n\nWith a body line",
+        false,
+    )
+    .unwrap();
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::History));
+    h.wait(
+        "files",
+        |a| matches!(&a.hist_files, Some(Ok(f)) if f.len() == 2),
+    );
+    h.wait("diff", |a| matches!(&a.hist_diff, Some(Ok(_))));
+    let s = h.screen();
+    assert!(s.contains("With a body line"), "{s}");
+    assert!(s.contains("b.txt"), "{s}");
+    assert!(s.contains("TWO"), "diff of a.txt should show:\n{s}");
+
+    // Click b.txt, then the older commit with the keyboard.
+    h.click(|a| *a == Action::Select(ListId::HistoryFiles, 1));
+    assert_eq!(h.app.hist_pane, HistPane::Files);
+    h.wait(
+        "b diff",
+        |a| matches!(&a.hist_diff, Some(Ok(d)) if d.path == "b.txt"),
+    );
+    assert!(h.screen().contains("bee"));
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    h.wait(
+        "base files",
+        |a| matches!(&a.hist_files, Some(Ok(f)) if f.len() == 1 && f[0].path == "a.txt"),
+    );
+    assert!(h.screen().contains("base commit"));
+}
+
+#[test]
+fn undo_amend_discard_and_stash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    fs::write(root.join("a.txt"), "changed\n").unwrap();
+    commit(&root, &["a.txt".into()], "oops summary\n\nbody text", false).unwrap();
+
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    // No upstream: the HEAD commit can be undone.
+    h.click(|a| *a == Action::Undo);
+    h.wait("undo", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 1)
+    });
+    assert_eq!(h.app.commit_msg.value, "oops summary");
+    assert_eq!(h.app.commit_desc.value, "body text");
+
+    // Commit it again, then amend with a new file and a new summary.
+    h.click(|a| *a == Action::Commit);
+    h.wait("recommit", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.changes.is_empty())
+    });
+    fs::write(root.join("c.txt"), "c\n").unwrap();
+    h.app.do_action(Action::Refresh);
+    h.wait("c.txt", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 1)
+    });
+    h.click(|a| *a == Action::ToggleAmend);
+    assert!(h.app.amend);
+    assert_eq!(h.app.commit_msg.value, "oops summary", "amend prefills");
+    h.click(|a| *a == Action::FocusCommit);
+    h.app
+        .on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    h.typ(" fixed");
+    h.click(|a| *a == Action::Commit);
+    h.wait("amend", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.changes.is_empty())
+    });
+    let r = git2::Repository::open(&root).unwrap();
+    let head = r.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.message().unwrap(), "oops summary fixed\n\nbody text");
+    assert_eq!(head.parent_count(), 1, "amend must not add a commit");
+    assert!(head.tree().unwrap().get_name("c.txt").is_some());
+    assert!(!h.app.amend);
+
+    // Discard asks first; Cancel keeps the change, OK reverts it.
+    fs::write(root.join("a.txt"), "dirty\n").unwrap();
+    h.app.do_action(Action::Refresh);
+    h.wait("dirty", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 1)
+    });
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(matches!(h.app.modal, Some(Modal::Confirm { .. })));
+    assert!(h.screen().contains("Discard changes?"));
+    h.click(|a| *a == Action::ModalCancel);
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "dirty\n");
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("discard", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.changes.is_empty())
+    });
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "changed\n");
+
+    // Stash a change (S), see it in the stash list (z), restore it.
+    fs::write(root.join("a.txt"), "stash me\n").unwrap();
+    h.app.do_action(Action::Refresh);
+    h.wait("dirty2", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 1)
+    });
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE));
+    h.wait("stash", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.changes.is_empty() && s.stashes.len() == 1)
+    });
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert!(h.screen().contains("stash@{0}"));
+    h.click(|a| matches!(a, Action::StashRestore(0)));
+    h.wait("restore", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.changes.len() == 1 && s.stashes.is_empty())
+    });
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).unwrap(),
+        "stash me\n"
+    );
+
+    // Stash again and drop it through the confirm dialog.
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE));
+    h.wait("stash2", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.stashes.len() == 1)
+    });
+    h.app.do_action(Action::OpenStashes);
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(h.screen().contains("Discard stash?"));
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    h.wait("drop", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.stashes.is_empty())
+    });
+}
+
 fn to_html(buf: &ratatui::buffer::Buffer) -> String {
     use ratatui::style::Color;
     let hex = |c: Color, d: &str| match c {
@@ -426,6 +584,18 @@ fn dump_screens() {
         |a| matches!(&a.cmp_diff, Some(Ok(d)) if d.path == "src/main.rs"),
     );
     shot(&mut h, "compare");
+    h.click(|a| *a == Action::SetTab(Tab::History));
+    h.wait("hist", |a| a.hist_diff.is_some());
+    h.click(|a| *a == Action::Select(ListId::HistoryFiles, 1));
+    h.wait(
+        "hist diff",
+        |a| matches!(&a.hist_diff, Some(Ok(d)) if d.path == "src/auth.rs"),
+    );
+    shot(&mut h, "history");
+    h.click(|a| *a == Action::SetTab(Tab::Changes));
+    h.app.do_action(Action::DiscardSelected);
+    shot(&mut h, "discard");
+    h.app.modal = None;
     h.click(|a| *a == Action::GoRepos);
     shot(&mut h, "repos");
 }

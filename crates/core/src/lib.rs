@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod compare;
 pub mod git_ops;
 pub mod ide;
+pub mod partial;
 pub mod scan;
 pub mod state;
 pub mod worker;

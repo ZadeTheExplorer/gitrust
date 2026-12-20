@@ -15,6 +15,7 @@ use ratatui::crossterm::event::{
 
 use crate::app::{Action, App, HistPane, ListId, Modal, Screen, Side, Tab};
 use crate::ui;
+use gitrust_core::partial::Check;
 
 fn repo(dir: &Path) -> PathBuf {
     let root = init(dir).unwrap();
@@ -139,7 +140,7 @@ fn click_through_changes_commit_and_compare() {
         .position(|c| c.path == "b.txt")
         .unwrap();
     h.click(|a| *a == Action::ToggleFile(b_idx));
-    assert!(h.app.excluded.contains("b.txt"));
+    assert_eq!(h.app.sel.file("b.txt"), Check::None);
     h.click(|a| *a == Action::FocusCommit);
     h.typ("feature edit");
     h.click(|a| *a == Action::Commit);
@@ -677,4 +678,83 @@ fn dump_screens() {
     h.app.modal = None;
     h.click(|a| *a == Action::GoRepos);
     shot(&mut h, "repos");
+}
+
+fn key(h: &mut Harness, code: KeyCode) {
+    h.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+/// Picks lines and a hunk with mouse and keys, commits, checks HEAD.
+#[test]
+fn pick_lines_and_hunks_then_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    let base: String = (1..=30).map(|i| format!("l{i}\n")).collect();
+    fs::write(root.join("a.txt"), &base).unwrap();
+    commit(&root, &["a.txt".into()], "thirty lines", false).unwrap();
+    let work = base
+        .replace("l2\n", "l2 keep\nDEBUG\n")
+        .replace("l25\n", "l25 later\n");
+    fs::write(root.join("a.txt"), &work).unwrap();
+
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait(
+        "diff",
+        |a| matches!(&a.diff, Some(Ok(d)) if d.fingerprint.is_some()),
+    );
+    let s = h.screen();
+    assert!(s.contains("pick lines"), "{s}");
+
+    let find = |h: &Harness, text: &str| match &h.app.diff {
+        Some(Ok(d)) => d.lines.iter().position(|l| l.text == text).unwrap(),
+        _ => panic!("no diff"),
+    };
+    // Mouse: untick the DEBUG line via its checkbox.
+    let debug = find(&h, "DEBUG");
+    h.click(|a| *a == Action::ToggleLine(debug));
+    assert_eq!(h.app.sel.file("a.txt"), Check::Partial);
+    let s = h.screen();
+    assert!(s.contains("(1 partly)"), "{s}");
+    assert!(s.contains("[-] M a.txt"), "{s}");
+
+    // Keys: jump to the second hunk and leave it out.
+    key(&mut h, KeyCode::Char(']'));
+    let later = find(&h, "l25 later");
+    let (hs, he) = match &h.app.diff {
+        Some(Ok(d)) => d.hunk_bounds(later).unwrap(),
+        _ => unreachable!(),
+    };
+    assert!((hs..he).contains(&h.app.diff_cursor));
+    key(&mut h, KeyCode::Char('a'));
+    key(&mut h, KeyCode::Esc);
+    assert!(!h.app.diff_focus);
+    assert_eq!(
+        h.app.screen,
+        Screen::Repo,
+        "esc in the diff must not leave the repo"
+    );
+
+    h.click(|a| *a == Action::FocusCommit);
+    h.typ("partial");
+    h.click(|a| *a == Action::Commit);
+    h.wait("commit", |a| {
+        a.busy.is_none() && a.status.as_ref().is_some_and(|s| s.0.contains("Committed"))
+    });
+
+    let r = git2::Repository::open(&root).unwrap();
+    let tree = r.head().unwrap().peel_to_tree().unwrap();
+    let blob = r
+        .find_blob(tree.get_path(Path::new("a.txt")).unwrap().id())
+        .unwrap();
+    assert_eq!(
+        std::str::from_utf8(blob.content()).unwrap(),
+        base.replace("l2\n", "l2 keep\n")
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), work);
+    // Picks are cleared after the commit; the leftovers are fully checked.
+    h.wait("snapshot", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 1)
+    });
+    assert_eq!(h.app.sel.file("a.txt"), Check::All);
 }

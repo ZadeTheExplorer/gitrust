@@ -11,6 +11,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use crate::accounts::{self, Account, AccountStatus, Provider, RemoteRepo, TokenSource};
 use crate::compare::{self, Comparison};
 use crate::git_ops::{self, CommitInfo, FileChange, FileDiff, Snapshot};
+use crate::partial::PartialFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -83,6 +84,8 @@ pub enum Job {
     Commit {
         repo: PathBuf,
         include: Vec<String>,
+        /// Files with only some lines picked.
+        partial: Vec<PartialFile>,
         message: String,
         amend: bool,
     },
@@ -282,11 +285,12 @@ impl Worker {
                     Job::Commit {
                         repo,
                         include,
+                        partial,
                         message,
                         amend,
                     } => done(
                         Op::Commit,
-                        git_ops::commit(&repo, &include, &message, amend),
+                        git_ops::commit_partial(&repo, &include, &partial, &message, amend),
                     ),
                     Job::Discard { repo, paths } => {
                         done(Op::Discard, git_ops::discard(&repo, &paths))

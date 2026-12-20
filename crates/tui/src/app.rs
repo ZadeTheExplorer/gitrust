@@ -2,7 +2,6 @@
 //! keys, mouse clicks (via hit regions recorded during rendering), worker
 //! results and background tasks.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -10,9 +9,11 @@ use std::time::{Duration, Instant};
 use gitrust_core::accounts::{self, Account, AccountStatus, Provider, RemoteRepo};
 use gitrust_core::compare::{self, Comparison};
 use gitrust_core::git_ops::{
-    self, CommitInfo, FileChange, FileDiff, LineKind, Snapshot, StashInfo, repo_name_from_url,
+    self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot, StashInfo,
+    repo_name_from_url,
 };
 use gitrust_core::ide;
+use gitrust_core::partial::{Reload, Selection};
 use gitrust_core::scan::scan_for_repos;
 use gitrust_core::state::{AppState, NoRepoAction, RepoEntry, normalize};
 use gitrust_core::worker::{Event, Job, Op, Worker};
@@ -130,6 +131,12 @@ pub enum Action {
     Activate(ListId, usize),
     ToggleFile(usize),
     ToggleAll,
+    /// Diff line index: move the diff cursor there.
+    DiffCursor(usize),
+    /// Diff line index: include/leave out that changed line.
+    ToggleLine(usize),
+    /// Diff line index: include/leave out the hunk containing it.
+    ToggleHunk(usize),
     FocusCommit,
     FocusDescription,
     FocusRepoFilter,
@@ -313,7 +320,11 @@ pub struct App {
     snap_gen: u64,
     snap_inflight: bool,
     last_refresh: Instant,
-    pub excluded: HashSet<String>,
+    /// Files and lines picked for the next commit.
+    pub sel: Selection,
+    /// Arrow keys move a line cursor in the diff (for picking lines).
+    pub diff_focus: bool,
+    pub diff_cursor: usize,
     pub files_sel: Sel,
     pub diff: Option<Result<FileDiff, String>>,
     diff_gen: u64,
@@ -416,7 +427,9 @@ impl App {
             snap_gen: 0,
             snap_inflight: false,
             last_refresh: Instant::now(),
-            excluded: HashSet::new(),
+            sel: Selection::default(),
+            diff_focus: false,
+            diff_cursor: 0,
             files_sel: Sel::default(),
             diff: None,
             diff_gen: 0,
@@ -530,7 +543,8 @@ impl App {
         self.focus = Focus::None;
         self.snapshot = None;
         self.snapshot_error = None;
-        self.excluded.clear();
+        self.sel.clear();
+        self.diff_focus = false;
         self.files_sel = Sel::default();
         self.diff = None;
         self.diff_for = None;
@@ -599,6 +613,7 @@ impl App {
         }
         if self.diff_for.as_deref() != Some(file.as_str()) {
             self.diff_scroll = 0;
+            self.diff_cursor = 0;
         }
         self.diff_for = Some(file.clone());
         self.diff_gen += 1;
@@ -868,9 +883,7 @@ impl App {
                 self.snap_inflight = false;
                 match result {
                     Ok(snap) => {
-                        let paths: HashSet<&str> =
-                            snap.changes.iter().map(|c| c.path.as_str()).collect();
-                        self.excluded.retain(|p| paths.contains(p.as_str()));
+                        self.sel.retain(&snap.changes);
                         self.files_sel.clamp(snap.changes.len());
                         self.branches_sel.clamp(snap.branches.len());
                         let head_changed = self.cmp_head.is_none();
@@ -893,6 +906,18 @@ impl App {
             }
             Event::Diff { generation, result } => {
                 if generation == self.diff_gen {
+                    if let Ok(d) = &result {
+                        if self.sel.diff_loaded(d) == Reload::Reset {
+                            self.notify(
+                                format!(
+                                    "{} changed on disk: line picks cleared, file unchecked",
+                                    d.path
+                                ),
+                                true,
+                            );
+                        }
+                        self.diff_cursor = self.diff_cursor.min(d.lines.len().saturating_sub(1));
+                    }
                     self.diff = Some(result);
                 }
             }
@@ -962,6 +987,7 @@ impl App {
                 match result {
                     Ok(msg) => {
                         if op == Op::Commit {
+                            self.sel.clear_partials();
                             self.commit_msg.clear();
                             self.commit_desc.clear();
                             self.amend = false;
@@ -1458,19 +1484,36 @@ impl App {
             Action::ToggleFile(i) => {
                 if let Some(f) = self.snapshot.as_ref().and_then(|s| s.changes.get(i)) {
                     let p = f.path.clone();
-                    if !self.excluded.remove(&p) {
-                        self.excluded.insert(p);
-                    }
+                    self.sel.toggle_file(&p);
                 }
+                self.diff_focus = false;
                 self.files_sel.set(i);
                 self.request_diff(false);
             }
             Action::ToggleAll => {
                 if let Some(s) = &self.snapshot {
-                    if self.excluded.is_empty() {
-                        self.excluded = s.changes.iter().map(|c| c.path.clone()).collect();
+                    self.sel.toggle_all(&s.changes);
+                }
+            }
+            Action::DiffCursor(i) => {
+                self.diff_focus = true;
+                self.diff_cursor = i;
+            }
+            Action::ToggleLine(i) | Action::ToggleHunk(i) => {
+                self.diff_focus = true;
+                self.diff_cursor = i;
+                if !self.can_pick_lines() {
+                    self.notify(
+                        "Lines can't be picked in this file (binary, too large or conflicted)",
+                        true,
+                    );
+                    return;
+                }
+                if let Some(Ok(d)) = &self.diff {
+                    if matches!(action, Action::ToggleHunk(_)) {
+                        self.sel.toggle_hunk(d, i);
                     } else {
-                        self.excluded.clear();
+                        self.sel.toggle_line(d, i);
                     }
                 }
             }
@@ -1767,6 +1810,7 @@ impl App {
             ListId::Repos => self.repos_sel.set(i),
             ListId::Files => {
                 self.files_sel.set(i);
+                self.diff_focus = false;
                 self.request_diff(false);
             }
             ListId::Branches => self.branches_sel.set(i),
@@ -1812,18 +1856,12 @@ impl App {
             self.notify("Write a commit summary first", true);
             return;
         }
-        let include: Vec<String> = self
+        let (include, partial) = self
             .snapshot
             .as_ref()
-            .map(|s| {
-                s.changes
-                    .iter()
-                    .filter(|c| !self.excluded.contains(&c.path))
-                    .map(|c| c.path.clone())
-                    .collect()
-            })
+            .map(|s| self.sel.commit_payload(&s.changes))
             .unwrap_or_default();
-        if include.is_empty() && !self.amend {
+        if include.is_empty() && partial.is_empty() && !self.amend {
             self.notify("No files selected to commit", true);
             return;
         }
@@ -1837,6 +1875,7 @@ impl App {
             Job::Commit {
                 repo,
                 include,
+                partial,
                 message: msg,
                 amend: self.amend,
             },
@@ -2108,6 +2147,9 @@ impl App {
 
     fn on_repo_key(&mut self, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if self.tab == Tab::Changes && self.diff_focus && self.on_diff_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('1') => return self.set_tab(Tab::Changes),
             KeyCode::Char('2') => return self.set_tab(Tab::Branches),
@@ -2145,6 +2187,7 @@ impl App {
                     KeyCode::Char(' ') => {
                         self.do_action(Action::ToggleFile(self.files_sel.selected))
                     }
+                    KeyCode::Right | KeyCode::Char('l') => self.focus_diff(),
                     KeyCode::Char('a') => self.do_action(Action::ToggleAll),
                     KeyCode::Char('A') => self.do_action(Action::ToggleAmend),
                     KeyCode::Char('c') => self.focus = Focus::Commit,
@@ -2244,6 +2287,105 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether lines of the shown diff can be picked.
+    pub fn can_pick_lines(&self) -> bool {
+        let Some(Ok(d)) = &self.diff else {
+            return false;
+        };
+        d.lines_selectable()
+            && self
+                .selected_file()
+                .is_some_and(|f| f.path == d.path && f.kind != ChangeKind::Conflicted)
+    }
+
+    fn focus_diff(&mut self) {
+        let Some(Ok(d)) = &self.diff else { return };
+        if d.lines.is_empty() {
+            return;
+        }
+        self.diff_focus = true;
+        // Start on the first change at or below the top of the view.
+        let from = self.diff_scroll.min(d.lines.len() - 1);
+        if self.diff_cursor < self.diff_scroll
+            || self.diff_cursor >= self.diff_scroll + self.diff_height.max(1)
+        {
+            self.diff_cursor = (from..d.lines.len())
+                .find(|&i| d.lines[i].line_ref().is_some())
+                .unwrap_or(from);
+        }
+        self.follow_cursor();
+    }
+
+    /// Scrolls the diff so the cursor row is visible.
+    fn follow_cursor(&mut self) {
+        let h = self.diff_height.max(1);
+        if self.diff_cursor < self.diff_scroll {
+            self.diff_scroll = self.diff_cursor;
+        } else if self.diff_cursor >= self.diff_scroll + h {
+            self.diff_scroll = self.diff_cursor + 1 - h;
+        }
+    }
+
+    /// Keys while the diff has the line cursor. Returns true if handled.
+    fn on_diff_key(&mut self, key: KeyEvent) -> bool {
+        let Some(Ok(d)) = &self.diff else {
+            self.diff_focus = false;
+            return false;
+        };
+        let n = d.lines.len();
+        let page = self.diff_height.max(1);
+        let cur = self.diff_cursor.min(n.saturating_sub(1));
+        let hunk = |fwd: bool| -> Option<usize> {
+            if fwd {
+                (cur + 1..n).find(|&i| d.lines[i].kind == LineKind::Hunk)
+            } else {
+                (0..cur).rev().find(|&i| d.lines[i].kind == LineKind::Hunk)
+            }
+        };
+        let (next_hunk, prev_hunk) = match key.code {
+            KeyCode::Char(']' | '}') => (hunk(true), None),
+            KeyCode::Char('[' | '{') => (None, hunk(false)),
+            _ => (None, None),
+        };
+        let line_no = d.lines.get(cur).and_then(|l| l.new_no.or(l.old_no));
+        let target = match key.code {
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                self.diff_focus = false;
+                return true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => Some(cur.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => Some((cur + 1).min(n.saturating_sub(1))),
+            KeyCode::PageUp | KeyCode::Char('K') => Some(cur.saturating_sub(page)),
+            KeyCode::PageDown | KeyCode::Char('J') => Some((cur + page).min(n.saturating_sub(1))),
+            KeyCode::Home | KeyCode::Char('g') => Some(0),
+            KeyCode::End | KeyCode::Char('G') => Some(n.saturating_sub(1)),
+            KeyCode::Char(']' | '}') => next_hunk,
+            KeyCode::Char('[' | '{') => prev_hunk,
+            KeyCode::Char(' ') => {
+                self.do_action(Action::ToggleLine(cur));
+                // Step on, so space can sweep through a block of lines.
+                Some((cur + 1).min(n.saturating_sub(1)))
+            }
+            KeyCode::Char('a') => {
+                self.do_action(Action::ToggleHunk(cur));
+                return true;
+            }
+            KeyCode::Enter => {
+                let line = line_no;
+                if let (Some(repo), Some(f)) = (self.repo.clone(), self.diff_for.clone()) {
+                    self.open_in_editor(repo.join(f), line);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        if let Some(t) = target {
+            self.diff_cursor = t;
+            self.follow_cursor();
+        }
+        true
     }
 
     fn on_modal_key(&mut self, key: KeyEvent) {

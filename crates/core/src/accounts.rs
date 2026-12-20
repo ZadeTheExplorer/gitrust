@@ -10,9 +10,15 @@
 //! | GitLab   | `GITLAB_TOKEN` (if `GITLAB_HOST` fits) | `glab config get token` | `gitrust` / `<host>` |
 //!
 //! Tokens are never written to gitrust's own files and never handed to the
-//! UI. They are used for the provider's REST API (who am I, list repos) and,
-//! as a last resort after ssh-agent and the git credential helper, for HTTPS
-//! fetch/pull/push/clone to the account's host (see `git_ops::callbacks`).
+//! UI. They are used for the provider's REST API (who am I, list repos) and
+//! for HTTPS fetch/pull/push/clone to the account's host: first by libgit2
+//! (see `git_ops::callbacks`), and by the `git` CLI fallback through a
+//! one-off credential helper that reads the token from the child's
+//! environment (see [`cli_credential_env`]).
+//!
+//! gitrust keeps at most one account per provider: one GitHub account and
+//! one GitLab account, whichever GitLab server it is on. Signing in to a
+//! provider again replaces that provider's account.
 //!
 //! All network calls go over HTTPS and trust the OS certificate store, so a
 //! company GitLab signed by an internal CA works when the OS trusts that CA.
@@ -207,13 +213,50 @@ pub fn accounts_path() -> Option<PathBuf> {
     crate::state::config_dir().map(|d| d.join("accounts.json"))
 }
 
-/// Saved accounts; a missing or unreadable file gives none.
+/// Saved accounts, at most one per provider; a missing or unreadable file
+/// gives none. Files from older versions could hold several GitLab
+/// accounts: the most recently added one wins.
 pub fn saved_accounts() -> Vec<Account> {
-    accounts_path()
+    let all = accounts_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<AccountsFile>(&s).ok())
         .map(|f| f.accounts)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    one_per_provider(all)
+}
+
+/// Keeps the last account of each provider, in their original order.
+fn one_per_provider(all: Vec<Account>) -> Vec<Account> {
+    let mut out: Vec<Account> = Vec::new();
+    for a in all.into_iter().rev() {
+        if !out.iter().any(|o| o.provider == a.provider) {
+            out.push(a);
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// The saved account for `provider`, if any. Signing in to that provider
+/// again replaces it.
+pub fn signed_in(provider: Provider) -> Option<Account> {
+    saved_accounts()
+        .into_iter()
+        .find(|a| a.provider == provider)
+}
+
+/// The account a new sign-in to `provider` would replace, picked from a
+/// list the UI already has.
+pub fn would_replace(accounts: &[Account], provider: Provider) -> Option<&Account> {
+    accounts.iter().find(|a| a.provider == provider)
+}
+
+/// One-line warning for the sign-in form: what a sign-in would replace.
+pub fn replace_note(existing: &Account) -> String {
+    format!(
+        "Signing in replaces {}. gitrust keeps one GitHub and one GitLab account.",
+        existing.label()
+    )
 }
 
 fn write_accounts(accounts: Vec<Account>) -> Result<()> {
@@ -228,12 +271,15 @@ fn write_accounts(accounts: Vec<Account>) -> Result<()> {
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
-/// Adds or replaces (same provider + host) an account.
-fn remember(account: &Account) -> Result<()> {
+/// Adds an account, replacing any account of the same provider. Returns
+/// the replaced account.
+fn remember(account: &Account) -> Result<Option<Account>> {
     let mut all = saved_accounts();
-    all.retain(|a| !a.same_login(account));
+    let old = all.iter().find(|a| a.provider == account.provider).cloned();
+    all.retain(|a| a.provider != account.provider);
     all.push(account.clone());
-    write_accounts(all)
+    write_accounts(all)?;
+    Ok(old)
 }
 
 fn forget(account: &Account) -> Result<()> {
@@ -524,7 +570,12 @@ pub fn sign_in(
         host,
         username,
     };
-    remember(&account)?;
+    if let Some(old) = remember(&account)?
+        && old.host != account.host
+    {
+        // One account per provider: the replaced server's token goes too.
+        delete_keychain_token(&old.host)?;
+    }
     Ok((account, source))
 }
 
@@ -537,13 +588,16 @@ fn token_was_typed(source: TokenSource, token: &str, host: &str) -> bool {
 /// owned by other tools (env vars, gh, glab) are left alone.
 pub fn sign_out(account: &Account) -> Result<()> {
     forget(account)?;
-    let deleted =
-        keyring::Entry::new(KEYRING_SERVICE, &account.host).and_then(|e| e.delete_credential());
+    delete_keychain_token(&account.host)
+}
+
+fn delete_keychain_token(host: &str) -> Result<()> {
+    let deleted = keyring::Entry::new(KEYRING_SERVICE, host).and_then(|e| e.delete_credential());
     match deleted {
         // No entry, or no keychain on this system: nothing stored to remove.
         Ok(()) | Err(keyring::Error::NoEntry) | Err(keyring::Error::NoDefaultStore) => Ok(()),
         Err(e) => Err(format!(
-            "Signed out, but couldn't remove the token from the OS keychain: {e}"
+            "Signed out of {host}, but couldn't remove its token from the OS keychain: {e}"
         )),
     }
 }
@@ -657,6 +711,63 @@ pub(crate) fn https_credentials(url: &str, username: Option<&str>) -> Option<(St
     Some((user.to_string(), token))
 }
 
+/// `scheme://host[:port]` of an HTTPS URL, without user info or path.
+fn https_origin(url: &str) -> Option<String> {
+    let rest = url
+        .get(..8)?
+        .eq_ignore_ascii_case("https://")
+        .then(|| &url[8..])?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    (!authority.is_empty()).then(|| format!("https://{}", authority.to_ascii_lowercase()))
+}
+
+/// Environment for running the `git` CLI against `url` with the signed-in
+/// account's token. Empty when the URL isn't HTTPS or no account serves it.
+///
+/// Adds, through `GIT_CONFIG_COUNT` (git 2.31+), a credential helper scoped
+/// to the URL's origin. An empty `helper` value first clears the user's own
+/// helpers for this command, so Git Credential Manager can't pop up a
+/// sign-in window for a server gitrust already has a token for. The token
+/// travels in the child's environment, never on its command line.
+pub(crate) fn cli_credential_env(url: &str) -> Vec<(String, String)> {
+    let Some(origin) = https_origin(url) else {
+        return Vec::new();
+    };
+    let Some((user, token)) = https_credentials(url, None) else {
+        return Vec::new();
+    };
+    credential_env(
+        &origin,
+        &user,
+        &token,
+        std::env::var("GIT_CONFIG_COUNT").ok(),
+    )
+}
+
+fn credential_env(
+    origin: &str,
+    user: &str,
+    token: &str,
+    existing_count: Option<String>,
+) -> Vec<(String, String)> {
+    // Keep config the user already passes this way.
+    let base: usize = existing_count
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0);
+    let key = format!("credential.{origin}.helper");
+    let helper = r#"!f() { test "$1" = get || exit 0; echo "username=$GITRUST_GIT_USERNAME"; echo "password=$GITRUST_GIT_PASSWORD"; }; f"#;
+    vec![
+        ("GIT_CONFIG_COUNT".into(), (base + 2).to_string()),
+        (format!("GIT_CONFIG_KEY_{base}"), key.clone()),
+        (format!("GIT_CONFIG_VALUE_{base}"), String::new()),
+        (format!("GIT_CONFIG_KEY_{}", base + 1), key),
+        (format!("GIT_CONFIG_VALUE_{}", base + 1), helper.into()),
+        ("GITRUST_GIT_USERNAME".into(), user.into()),
+        ("GITRUST_GIT_PASSWORD".into(), token.into()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +829,87 @@ mod tests {
     }
 
     #[test]
+    fn old_files_keep_one_account_per_provider() {
+        let a = |provider, host: &str| Account {
+            provider,
+            host: host.into(),
+            username: "u".into(),
+        };
+        let kept = one_per_provider(vec![
+            a(Provider::GitLab, "one.dev"),
+            a(Provider::GitHub, "github.com"),
+            a(Provider::GitLab, "two.dev"),
+        ]);
+        assert_eq!(
+            kept,
+            vec![
+                a(Provider::GitHub, "github.com"),
+                a(Provider::GitLab, "two.dev")
+            ]
+        );
+        assert_eq!(
+            would_replace(&kept, Provider::GitLab).map(|a| a.host.as_str()),
+            Some("two.dev")
+        );
+    }
+
+    #[test]
+    fn origins() {
+        assert_eq!(
+            https_origin("https://oauth2@GitLab.acme.dev:8443/g/r.git").as_deref(),
+            Some("https://gitlab.acme.dev:8443")
+        );
+        assert_eq!(
+            https_origin("https://acme.dev/gitlab/g/r.git").as_deref(),
+            Some("https://acme.dev")
+        );
+        assert_eq!(https_origin("http://acme.dev/r.git"), None);
+        assert_eq!(https_origin("git@acme.dev:r.git"), None);
+    }
+
+    /// The env from `cli_credential_env` makes the real `git` answer with the
+    /// account token for that server, ahead of the user's own helper (which
+    /// stands in for Git Credential Manager), and leaves other servers alone.
+    #[test]
+    fn cli_env_overrides_user_helper_for_that_server_only() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let gitconfig = tmp.path().join("gitconfig");
+        std::fs::write(
+            &gitconfig,
+            "[credential]\n\thelper = \"!f() { test \\\"$1\\\" = get && echo username=helper-user && echo password=from-user-helper; }; f\"\n",
+        )
+        .unwrap();
+        let fill = |url: &str, env: &[(String, String)]| {
+            let mut c = Command::new("git");
+            c.args(["credential", "fill"])
+                .env("GIT_CONFIG_GLOBAL", &gitconfig)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env_remove("GIT_CONFIG_COUNT")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            for (k, v) in env {
+                c.env(k, v);
+            }
+            let mut child = c.spawn().unwrap();
+            writeln!(child.stdin.take().unwrap(), "url={url}\n").unwrap();
+            String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+        };
+        let env = credential_env("https://gitlab.acme.dev", "oauth2", "test-token-not-real", None);
+        let out = fill("https://gitlab.acme.dev/team/app.git", &env);
+        assert!(out.contains("username=oauth2"), "{out}");
+        assert!(out.contains("password=test-token-not-real"), "{out}");
+        let out = fill("https://github.com/o/r.git", &env);
+        assert!(out.contains("password=from-user-helper"), "{out}");
+        // Config the user already passes through GIT_CONFIG_COUNT is kept.
+        let env = credential_env("https://gitlab.acme.dev", "oauth2", "t", Some("3".into()));
+        assert_eq!(env[0], ("GIT_CONFIG_COUNT".into(), "5".into()));
+        assert_eq!(env[1].0, "GIT_CONFIG_KEY_3");
+    }
+
+    #[test]
     fn parses_api_json() {
         let gh = r#"[{"full_name":"a/b","clone_url":"https://github.com/a/b.git",
             "ssh_url":"git@github.com:a/b.git","description":null,"private":true,
@@ -750,7 +942,7 @@ mod tests {
             host: "gitlab.acme.dev".into(),
             username: "alice".into(),
         };
-        remember(&acct).unwrap();
+        assert_eq!(remember(&acct).unwrap(), None);
         remember(&Account {
             username: "alice2".into(),
             ..acct.clone()
@@ -759,10 +951,28 @@ mod tests {
         let all = saved_accounts();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].username, "alice2");
+
+        // One GitLab account for all GitLab servers: another server replaces it.
+        let other = Account {
+            provider: Provider::GitLab,
+            host: "gitlab.com".into(),
+            username: "bob".into(),
+        };
+        let replaced = remember(&other).unwrap();
+        assert_eq!(replaced.map(|a| a.host), Some("gitlab.acme.dev".into()));
+        let gh = Account {
+            provider: Provider::GitHub,
+            host: GITHUB_HOST.into(),
+            username: "octo".into(),
+        };
+        assert_eq!(remember(&gh).unwrap(), None);
+        assert_eq!(saved_accounts(), vec![other.clone(), gh.clone()]);
+        assert_eq!(signed_in(Provider::GitLab), Some(other.clone()));
         let body = std::fs::read_to_string(tmp.path().join("accounts.json")).unwrap();
         assert!(!body.to_lowercase().contains("token"));
         assert!(body.contains(r#""provider": "gitlab""#));
-        forget(&acct).unwrap();
+        forget(&other).unwrap();
+        forget(&gh).unwrap();
         assert!(saved_accounts().is_empty());
     }
 }

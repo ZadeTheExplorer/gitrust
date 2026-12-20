@@ -14,6 +14,7 @@ use gitrust_core::git_ops::{
     repo_name_from_url,
 };
 use gitrust_core::ide;
+use gitrust_core::logging;
 use gitrust_core::partial::{Reload, Selection};
 use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
 use gitrust_core::scan::scan_for_repos;
@@ -121,6 +122,18 @@ pub enum Focus {
 
 /// Everything clickable. Rendering records `(Rect, Action)` pairs and a
 /// click runs the topmost action under the pointer.
+/// Key / mouse handling slower than this gets a `ui key|mouse` log line.
+const SLOW_INPUT: Duration = Duration::from_millis(8);
+
+/// Variant name only: payloads can hold typed text or paths.
+fn action_name(a: &Action) -> String {
+    let mut s = format!("{a:?}");
+    if let Some(i) = s.find(['(', ' ', '{']) {
+        s.truncate(i);
+    }
+    s
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Quit,
@@ -347,6 +360,8 @@ enum Bg {
 
 pub struct App {
     pub state: AppState,
+    /// Where the performance log goes (`None` = off); shown in Help.
+    pub log_dir: Option<PathBuf>,
     state_path: Option<PathBuf>,
     pub screen: Screen,
     pub tab: Tab,
@@ -461,6 +476,7 @@ impl App {
         let (bg_tx, bg_rx) = channel();
         Self {
             state,
+            log_dir: None,
             state_path,
             screen: Screen::Repos,
             tab: Tab::Changes,
@@ -914,7 +930,7 @@ impl App {
     /// Drains worker and background results. Returns true if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(ev) = self.worker.rx.try_recv() {
+        while let Some((ev, _timing)) = self.worker.try_recv() {
             self.on_worker(ev);
             changed = true;
         }
@@ -1641,6 +1657,9 @@ impl App {
     // ------------------------------------------------------------- actions
 
     pub fn do_action(&mut self, action: Action) {
+        let _t = logging::enabled()
+            .then(|| logging::span("ui", format!("action:{}", action_name(&action))))
+            .flatten();
         match action {
             Action::Quit => self.quit = true,
             Action::Help => self.modal = Some(Modal::Help),
@@ -2425,6 +2444,9 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // Raw input is frequent; only slow handling is worth a line (the
+        // action it triggers is logged separately).
+        let _t = logging::span_over("ui", "key", SLOW_INPUT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             self.quit = true;
@@ -2517,15 +2539,17 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char('1') => return self.set_tab(Tab::Changes),
-            KeyCode::Char('2') => return self.set_tab(Tab::Branches),
-            KeyCode::Char('3') => return self.set_tab(Tab::Compare),
-            KeyCode::Char('4') => return self.set_tab(Tab::History),
+            KeyCode::Char('1') => return self.do_action(Action::SetTab(Tab::Changes)),
+            KeyCode::Char('2') => return self.do_action(Action::SetTab(Tab::Branches)),
+            KeyCode::Char('3') => return self.do_action(Action::SetTab(Tab::Compare)),
+            KeyCode::Char('4') => return self.do_action(Action::SetTab(Tab::History)),
             KeyCode::Tab | KeyCode::BackTab => {
                 let i = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
                 let back = key.code == KeyCode::BackTab || shift;
                 let n = Tab::ALL.len();
-                return self.set_tab(Tab::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]);
+                return self.do_action(Action::SetTab(
+                    Tab::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }],
+                ));
             }
             KeyCode::Char('r') | KeyCode::F(5) => return self.do_action(Action::Refresh),
             KeyCode::Char('f') => return self.do_action(Action::Fetch),
@@ -2882,6 +2906,7 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, ev: MouseEvent) {
+        let _t = logging::span_over("ui", "mouse", SLOW_INPUT);
         let pos = Position::new(ev.column, ev.row);
         match ev.kind {
             MouseEventKind::Moved | MouseEventKind::Drag(_) => self.hover = Some(pos),

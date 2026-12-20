@@ -12,6 +12,7 @@ use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use gitrust_core::logging::{self, FrameStats};
 use gitrust_core::state::{AppState, default_path};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -34,6 +35,12 @@ gitrust-tui: terminal git client with mouse support
 USAGE:
     gitrust-tui [PATH]        open the repository containing PATH (default: current folder)
     gitrust-tui --repos       start in the repository browser
+
+LOGGING (performance timings):
+    --log-dir <DIR>           write logs to DIR (or set GITRUST_LOG_DIR)
+    --no-log                  turn logging off (or set GITRUST_LOG=off)
+    Default folder: %LOCALAPPDATA%\\gitrust\\logs on Windows,
+    ~/.local/state/gitrust/logs on Linux, ~/Library/Logs/gitrust on macOS.
 
 If PATH is not inside a git repository, gitrust asks whether to open your
 last repository or the repository browser (the choice can be remembered).
@@ -67,7 +74,9 @@ fn restore() {
 fn main() -> io::Result<()> {
     let mut target: Option<PathBuf> = None;
     let mut force_browser = false;
-    for arg in std::env::args().skip(1) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let log_opts = logging::Options::from_args(&mut args);
+    for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -81,6 +90,8 @@ fn main() -> io::Result<()> {
             _ => target = Some(PathBuf::from(arg)),
         }
     }
+    // Declared before the app so it is dropped (and flushed) last.
+    let (_log, log_dir, log_err) = logging::init("tui", &log_opts);
     let cwd = std::env::current_dir()?;
     let target = target.map(|t| cwd.join(t)).unwrap_or(cwd);
 
@@ -90,7 +101,11 @@ fn main() -> io::Result<()> {
         .map(AppState::load)
         .unwrap_or_default();
     let mut app = App::new(state, state_path);
+    app.log_dir = log_dir;
     app.start_in(&target, force_browser);
+    if let Some(e) = log_err {
+        app.notify(format!("Logging off: {e}"), true);
+    }
 
     // Leave the terminal usable even if we panic.
     let hook = std::panic::take_hook();
@@ -108,6 +123,8 @@ fn main() -> io::Result<()> {
 fn run(term: &mut Term, app: &mut App) -> io::Result<()> {
     let mut dirty = true;
     let mut last_tick = Instant::now();
+    // Slow = over one 60 Hz frame; summary once a minute.
+    let mut frames = FrameStats::new(Duration::from_millis(16), Duration::from_secs(60));
     while !app.quit {
         if app.pump() {
             dirty = true;
@@ -117,7 +134,9 @@ fn run(term: &mut Term, app: &mut App) -> io::Result<()> {
             dirty |= app.tick();
         }
         if dirty {
+            let t = Instant::now();
             term.draw(|f| ui::draw(f, app))?;
+            frames.frame(t.elapsed());
             dirty = false;
         }
         if event::poll(Duration::from_millis(50))? {

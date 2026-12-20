@@ -41,6 +41,29 @@ GPU-rendered UI and all git work done off the UI thread.
 
 Rough numbers on a 4-core container: status of a 40,000-file repo with 2,000 modified files takes ~115 ms (on a worker thread); `git status` takes ~85 ms.
 
+## Performance log
+
+Both apps write timings to a log file so slowdowns can be investigated (and compared with other clients) after the fact.
+
+- **Where**: `%LOCALAPPDATA%\gitrust\logs` on Windows, `~/.local/state/gitrust/logs` on Linux, `~/Library/Logs/gitrust` on macOS. Files are `gitrust-gui.log` and `gitrust-tui.log`. The TUI's Help (`?`) and the GUI's status bar show the folder.
+- **Change it**: `--log-dir <DIR>` on either app, or `GITRUST_LOG_DIR`. Turn it off with `--no-log` or `GITRUST_LOG=off`.
+- **Rotation**: a file rolls over at 5 MB; 4 old files are kept (`gitrust-tui.1.log` … `.4.log`), so at most 25 MB per app.
+- **Format**: one tab-separated line per record: UTC time, category, name, milliseconds, details.
+
+```text
+2026-12-20T16:53:37.151Z  job    snapshot     50.7  run=3.2 spawn=0.2 wait=47.3 handle=0.0 ok files=8 branches=2 repo=gitrust
+2026-12-20T16:53:37.100Z  ui     action:Refresh  0.1
+2026-12-20T16:53:41.105Z  frame  summary      -     frames=11 window_s=7 mean=0.5 p50=0.4 p95=0.9 max=0.9
+```
+
+  - `job`: every git job, total time from the click/key to the UI having applied the result. `run` = git work on the worker thread, `wait` = result waiting for the UI to pick it up, `handle` = UI processing.
+  - `ui`: TUI actions (every click and key that maps to an action); raw key/mouse handling only when slower than 8 ms. Key codes and typed text are never logged.
+  - `frame`: frames slower than 16 ms one by one, plus a once-a-minute summary. GUI frame time is egui's CPU time per frame (UI + tessellation + render submit).
+  - `startup first_frame`: process start to the first frame on screen.
+- **Cost**: logging calls do a `format!` and a non-blocking channel send (~0.6 µs measured); file writes happen on a separate thread. If that thread falls behind, lines are dropped and counted (`dropped_lines` on the `session end` line) instead of slowing the UI.
+
+Tip: `cut -f2-4 gitrust-tui.log | sort -t$'\t' -k3 -n -r | head` lists the slowest records.
+
 ## Authentication
 
 Fetch/pull/push try, in order: ssh-agent, `~/.ssh/id_ed25519|id_ecdsa|id_rsa`, your git credential helper (e.g. Git Credential Manager). If libgit2 still can't authenticate or reach the remote, gitrust retries the operation with your installed `git` CLI, so anything that works in your terminal works here.

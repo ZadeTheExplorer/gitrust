@@ -2703,7 +2703,13 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 ),
                 k(",", "settings"),
                 k("q  Ctrl+C", "quit"),
-                Line::raw(""),
+                Line::styled(
+                    match &app.log_dir {
+                        Some(d) => format!("Performance log: {}", d.display()),
+                        None => "Performance log: off".to_string(),
+                    },
+                    theme::dim(),
+                ),
                 Line::styled("Press any key or click Close.", theme::dim()),
             ];
             f.render_widget(Paragraph::new(lines), inner);

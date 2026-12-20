@@ -4,6 +4,11 @@ name: Windows build
 # There are deliberately no push or pull_request triggers.
 on:
   workflow_dispatch:
+    inputs:
+      tui_installer:
+        description: Also build a per-user installer for gitrust-tui (no admin needed)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -79,4 +84,29 @@ jobs:
         with:
           name: gitrust-tui-windows-x64
           path: target/${{ env.TARGET }}/release/gitrust-tui.exe
+          if-no-files-found: error
+
+      # Optional per-user installer (Inno Setup). Same exe as above, plus a
+      # PATH entry and an uninstaller. Does not need admin rights to install.
+      - name: Build TUI installer
+        if: inputs.tui_installer && steps.tui.outputs.present == 'true'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $ver = ($meta.packages | Where-Object name -eq 'gitrust-tui').version
+          $exe = (Resolve-Path "target\$env:TARGET\release\gitrust-tui.exe").Path
+          & $iscc "/DAppVersion=$ver" "/DSourceExe=$exe" "/Otarget\installer" installer\gitrust-tui.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload TUI installer
+        if: inputs.tui_installer && steps.tui.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitrust-tui-setup-windows-x64
+          path: target/installer/*.exe
           if-no-files-found: error

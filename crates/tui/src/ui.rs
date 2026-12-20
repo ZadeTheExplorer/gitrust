@@ -2,7 +2,7 @@
 //! every scrollable area a scroll region, so the mouse works everywhere the
 //! keyboard does.
 
-use gitrust_core::accounts::Provider;
+use gitrust_core::accounts::{AccountStatus, Provider};
 use gitrust_core::branch_list::BranchRow;
 use gitrust_core::compare::Comparison;
 use gitrust_core::conflicts::{ConflictKind, ConflictState};
@@ -23,8 +23,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    Action, App, CompareView, Focus, HistPane, ListId, Modal, RemoteState, Screen, ScrollId, Sel,
-    Side, Tab, display_path,
+    Action, App, Axis, Bar, CompareView, Divider, Drag, Focus, HistPane, ListId, MIN_LEFT,
+    MIN_RIGHT, Modal, RemoteState, Screen, ScrollId, Sel, Side, Tab, display_path,
 };
 use crate::input::TextInput;
 use crate::theme;
@@ -40,6 +40,10 @@ enum Btn {
 struct Cx {
     hits: Vec<(Rect, Action)>,
     scrolls: Vec<(Rect, ScrollId)>,
+    bars: Vec<Bar>,
+    divider: Option<Divider>,
+    /// The file pane width the user chose (`AppState::tui_split`).
+    split: Option<u16>,
     hover: Option<Position>,
     cursor: Option<Position>,
 }
@@ -55,6 +59,45 @@ impl Cx {
     }
     fn hovered(&self, r: Rect) -> bool {
         self.hover.is_some_and(|p| r.contains(p))
+    }
+
+    /// Draws a vertical scrollbar on the right column of `area` (a pane's
+    /// border or a list's last column) and makes it draggable.
+    #[allow(clippy::too_many_arguments)]
+    fn vbar(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        id: ScrollId,
+        len: usize,
+        view: usize,
+        pos: usize,
+        thumb: Style,
+    ) {
+        if len <= view || area.width == 0 {
+            return;
+        }
+        let max = len - view;
+        let mut sb = ScrollbarState::new(max).position(pos.min(max));
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(thumb)
+                .track_style(Style::default().fg(theme::SURFACE)),
+            area,
+            &mut sb,
+        );
+        self.bars.push(Bar {
+            track: Rect {
+                x: area.right() - 1,
+                width: 1,
+                ..area
+            },
+            id,
+            axis: Axis::Vertical,
+            max,
+        });
     }
 
     /// Draws ` label ` at (x, y) if it fits before `max_x`; returns width used.
@@ -231,18 +274,15 @@ fn list(
         cx.hit(r, Action::Select(id, i));
         out.push((r, i));
     }
-    if len > h {
-        let mut sb = ScrollbarState::new(len.saturating_sub(h)).position(sel.offset);
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .thumb_style(Style::default().fg(theme::ACCENT_DIM))
-                .track_style(Style::default().fg(theme::SURFACE)),
-            area,
-            &mut sb,
-        );
-    }
+    cx.vbar(
+        f,
+        area,
+        ScrollId::List(id),
+        len,
+        h,
+        sel.offset,
+        Style::default().fg(theme::ACCENT_DIM),
+    );
     out
 }
 
@@ -261,6 +301,7 @@ fn diff_view(
     area: Rect,
     diff: Option<&Result<FileDiff, String>>,
     scroll: &mut usize,
+    hscroll: &mut usize,
     id: ScrollId,
     empty: &str,
     pick: Option<Pick>,
@@ -292,12 +333,14 @@ fn diff_view(
     };
     let focused = pick.is_some_and(|p| p.cursor.is_some());
     let mut block = pane(title, focused);
+    let mut hint_w = 0;
     if pick.is_some() {
         let hint = if focused {
             " space line · a hunk · [ ] jump · esc back "
         } else {
             " → pick lines "
         };
+        hint_w = hint.chars().count() as u16;
         block = block.title_bottom(Line::styled(hint, theme::dim()).right_aligned());
     }
     let inner = block.inner(area);
@@ -326,6 +369,12 @@ fn diff_view(
     let mut lines = Vec::with_capacity(h);
     // Checkbox column when lines can be picked.
     let cb_w: u16 = if pick.is_some() { 4 } else { 0 };
+    // The code column: one leading space, then the line from `hscroll` on.
+    let text_x = inner.x + 13 + cb_w;
+    let width = inner.width.saturating_sub(13 + cb_w) as usize;
+    let code_w = width.saturating_sub(1);
+    let max_h = d.max_line_len.saturating_sub(code_w);
+    *hscroll = (*hscroll).min(max_h);
     for (row_i, l) in d.lines.iter().skip(*scroll).take(h).enumerate() {
         let idx = *scroll + row_i;
         let check = pick.and_then(|p| match l.kind {
@@ -397,9 +446,8 @@ fn diff_view(
         } else {
             format!("{} {}", num(l.old_no), num(l.new_no))
         };
-        let mut text = format!(" {}", clean(&l.text));
+        let mut text = code_window(&l.text, *hscroll, code_w);
         // Pad so the background colour spans the whole row.
-        let width = inner.width.saturating_sub(13 + cb_w) as usize;
         let n = text.chars().count();
         if n < width {
             text.push_str(&" ".repeat(width - n));
@@ -442,19 +490,63 @@ fn diff_view(
         lines.push(Line::styled("… diff truncated", theme::dim()));
     }
     f.render_widget(Paragraph::new(lines), inner);
-    if d.lines.len() > h {
-        let mut sb = ScrollbarState::new(d.lines.len().saturating_sub(h)).position(*scroll);
+    cx.vbar(
+        f,
+        area,
+        id,
+        d.lines.len(),
+        h,
+        *scroll,
+        Style::default().fg(theme::TEXT_DIM),
+    );
+    // Sideways bar on the bottom border, under the code column and clear
+    // of the hint text.
+    let bar_w = (area.right().saturating_sub(1 + hint_w)).saturating_sub(text_x);
+    if max_h > 0 && bar_w >= 4 && area.height >= 3 {
+        let track = Rect::new(text_x, area.bottom() - 1, bar_w, 1);
+        let mut sb = ScrollbarState::new(max_h).position(*hscroll);
         f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            Scrollbar::new(ScrollbarOrientation::HorizontalBottom)
                 .begin_symbol(None)
                 .end_symbol(None)
+                .thumb_symbol("■")
                 .thumb_style(Style::default().fg(theme::TEXT_DIM))
                 .track_style(Style::default().fg(theme::SURFACE)),
-            area,
+            track,
             &mut sb,
         );
+        cx.bars.push(Bar {
+            track,
+            id,
+            axis: Axis::Horizontal,
+            max: max_h,
+        });
     }
     h
+}
+
+/// The visible slice of a diff line, `skip` chars in and `w` chars wide,
+/// after a one-cell lead. `‹` and `›` mark text cut off at either side.
+fn code_window(text: &str, skip: usize, w: usize) -> String {
+    let mut out = String::with_capacity(w + 1);
+    out.push(if skip > 0 { '‹' } else { ' ' });
+    let mut chars = text
+        .chars()
+        .skip(skip)
+        .map(|c| if c.is_control() { '·' } else { c });
+    let mut n = 0;
+    while let Some(c) = chars.next() {
+        if n + 1 == w && chars.clone().next().is_some() {
+            out.push('›');
+            break;
+        }
+        out.push(c);
+        n += 1;
+        if n == w {
+            break;
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,6 +601,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut cx = Cx {
         hits: Vec::new(),
         scrolls: Vec::new(),
+        bars: Vec::new(),
+        divider: None,
+        split: app.state.tui_split,
         hover: app.hover,
         cursor: None,
     };
@@ -520,10 +615,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::Repo => draw_repo(f, &mut cx, main, app),
     }
     draw_status(f, &mut cx, status, app);
+    if let Some(div) = cx.divider {
+        let dragging = matches!(app.drag, Some(Drag::Split(_)));
+        if dragging || cx.hovered(div.grip) {
+            // Light up the border being grabbed.
+            let x = div.grip.x;
+            for y in div.grip.y..div.grip.bottom() {
+                f.buffer_mut()[(x, y)].set_fg(theme::FOCUS);
+            }
+        }
+    }
     if app.modal.is_some() {
         // A modal captures the mouse: nothing behind it is clickable.
         cx.hits.clear();
         cx.scrolls.clear();
+        cx.bars.clear();
+        cx.divider = None;
         cx.cursor = None;
         draw_modal(f, &mut cx, area, app);
     }
@@ -532,6 +639,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     app.hits = cx.hits;
     app.scrolls = cx.scrolls;
+    app.bars = cx.bars;
+    app.divider = cx.divider;
 }
 
 fn draw_status(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
@@ -551,7 +660,7 @@ fn draw_status(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
                 " c commit · x discard · S stash · z stashes · A amend · u undo · ? help · q quit "
             }
             Tab::History => " ← → commits/files · J K scroll diff · u undo · ? help · q quit ",
-            _ => " 1-4 tabs · r refresh · e open in IDE · b repos · ? help · q quit ",
+            _ => " 1-4 tabs · r refresh · e open in IDE · w web · b repos · ? help · q quit ",
         },
     };
     let hint_w = hints.chars().count() as u16;
@@ -765,7 +874,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut spans = vec![Span::raw(" "), Span::styled(name, theme::title())];
-    let (mut ahead, mut behind, mut has_remote) = (0, 0, false);
+    let (mut ahead, mut behind, mut has_remote, mut has_web) = (0, 0, false, false);
     if let Some(s) = &app.snapshot {
         spans.push(Span::styled(" / ", theme::dim()));
         spans.push(Span::styled(clean(&s.head_desc), theme::title()));
@@ -782,6 +891,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             ));
         }
         (ahead, behind, has_remote) = (s.ahead, s.behind, s.has_remote);
+        has_web = s.web_url.is_some();
     }
     let left_w: u16 = spans.iter().map(|s| s.content.chars().count() as u16).sum();
     f.render_widget(Paragraph::new(Line::from(spans)), header);
@@ -807,6 +917,11 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         (pull_label.as_str(), Action::Pull, net(false)),
         (push_label.as_str(), Action::Push, net(ahead > 0)),
         ("Open in IDE", Action::OpenIdeRepo, Btn::Normal),
+        (
+            "Web",
+            Action::OpenWeb,
+            if has_web { Btn::Normal } else { Btn::Disabled },
+        ),
         ("?", Action::Help, Btn::Normal),
     ];
     let bx = header.x + left_w + 2;
@@ -997,13 +1112,27 @@ fn draw_conflicts(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App, state: &Con
     }
 }
 
-fn split_lr(area: Rect) -> [Rect; 2] {
-    let left = (area.width * 36 / 100).clamp(28.min(area.width), 60);
-    Layout::horizontal([Constraint::Length(left), Constraint::Min(1)]).areas(area)
+/// Splits a body into the file pane and the diff pane. The border between
+/// them can be dragged (or moved with Ctrl+← →, - +); the width sticks.
+fn split_lr(cx: &mut Cx, area: Rect) -> [Rect; 2] {
+    let auto = (area.width * 36 / 100).clamp(28.min(area.width), 60);
+    let left = match cx.split {
+        Some(w) if area.width >= MIN_LEFT + MIN_RIGHT => w.clamp(MIN_LEFT, area.width - MIN_RIGHT),
+        _ => auto,
+    };
+    let [l, r] = Layout::horizontal([Constraint::Length(left), Constraint::Min(1)]).areas(area);
+    if left > 0 && r.width > 0 {
+        cx.divider = Some(Divider {
+            grip: Rect::new(l.right() - 1, area.y, 2, area.height),
+            area,
+            left,
+        });
+    }
+    [l, r]
 }
 
 fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
-    let [left, right] = split_lr(area);
+    let [left, right] = split_lr(cx, area);
     let [files_area, commit_area] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(6)]).areas(left);
 
@@ -1231,6 +1360,7 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         right,
         app.diff.as_ref(),
         &mut app.diff_scroll,
+        &mut app.diff_hscroll,
         ScrollId::Diff,
         "Select a file to see its diff",
         pick,
@@ -1239,10 +1369,7 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
 }
 
 fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
-    // The list is the point of this tab, so it gets half the width.
-    let left_w = (area.width / 2).clamp(28.min(area.width), 80);
-    let [left, right] =
-        Layout::horizontal([Constraint::Length(left_w), Constraint::Min(1)]).areas(area);
+    let [left, right] = split_lr(cx, area);
     let branches = app
         .snapshot
         .as_ref()
@@ -1563,6 +1690,14 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 format!("−{}", c.deletions),
                 Style::default().fg(theme::REMOVED),
             ),
+            Span::styled(
+                if c.renames_exact_only {
+                    "  ·  exact renames only"
+                } else {
+                    ""
+                },
+                theme::dim(),
+            ),
         ],
         _ => vec![],
     };
@@ -1632,7 +1767,7 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
 
     match app.cmp_view {
         CompareView::Files => {
-            let [left, right] = split_lr(body);
+            let [left, right] = split_lr(cx, body);
             let block = pane(Line::styled(" Changed files ", theme::title()), true);
             let inner = block.inner(left);
             f.render_widget(block, left);
@@ -1694,6 +1829,7 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 right,
                 app.cmp_diff.as_ref(),
                 &mut app.cmp_diff_scroll,
+                &mut app.cmp_diff_hscroll,
                 ScrollId::CompareDiff,
                 "Select a file",
                 None,
@@ -1751,7 +1887,7 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
 }
 
 fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
-    let [left, right] = split_lr(area);
+    let [left, right] = split_lr(cx, area);
     let commits_active = app.hist_pane == HistPane::Commits;
     let block = pane(Line::styled(" History ", theme::title()), commits_active);
     let inner = block.inner(left);
@@ -1960,6 +2096,7 @@ fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         bottom,
         app.hist_diff.as_ref(),
         &mut app.hist_diff_scroll,
+        &mut app.hist_diff_hscroll,
         ScrollId::HistoryDiff,
         "Select a file to see what this commit changed",
         None,
@@ -2483,17 +2620,32 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
 
             let r = row(inner, 6);
             label(f, r, "Accounts");
+            // One account per provider: signing in again switches it.
+            let has = |p| {
+                accounts
+                    .iter()
+                    .flatten()
+                    .any(|s: &AccountStatus| s.account.provider == p)
+            };
             cx.buttons(
                 f,
                 after(r),
                 &[
                     (
-                        "Sign in to GitHub…",
+                        if has(Provider::GitHub) {
+                            "Switch GitHub account…"
+                        } else {
+                            "Sign in to GitHub…"
+                        },
                         Action::SignIn(Provider::GitHub),
                         Btn::Normal,
                     ),
                     (
-                        "Sign in to GitLab…",
+                        if has(Provider::GitLab) {
+                            "Switch GitLab account…"
+                        } else {
+                            "Sign in to GitLab…"
+                        },
                         Action::SignIn(Provider::GitLab),
                         Btn::Normal,
                     ),
@@ -2685,7 +2837,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         }
         Modal::Rewrite => draw_rewrite(f, cx, area, app),
         Modal::Help => {
-            let b = centered(area, 78, 37);
+            let b = centered(area, 80, 40);
             let inner = modal_box(f, b, "gitrust TUI: mouse and keys");
             let k = |key: &str, what: &str| {
                 Line::from(vec![
@@ -2698,10 +2850,19 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                     "Everything is clickable. Wheel scrolls lists and diffs. Double-click opens.",
                     theme::bold(),
                 ),
+                Line::raw("Drag scrollbars and the border between panes to resize."),
                 Line::raw(""),
                 k("1 2 3 4 / Tab", "Changes, Branches, Compare, History"),
                 k("↑ ↓ j k", "move selection"),
                 k("PgUp PgDn J K", "scroll the diff"),
+                k(
+                    "Shift+← →  < >",
+                    "scroll the diff sideways (also Shift+wheel)",
+                ),
+                k(
+                    "Ctrl+← →  - +",
+                    "narrow / widen the file pane (or drag its border)",
+                ),
                 k("space / a", "include file in commit / toggle all"),
                 k("→ l", "Changes: pick lines in the diff (← h Esc to leave)"),
                 k(
@@ -2730,6 +2891,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 k("f  p  P", "fetch, pull, push"),
                 k("r  F5", "refresh"),
                 k("e  /  E", "open selected file / repo in your IDE"),
+                k("w", "view the repository on GitHub / GitLab in the browser"),
                 k("Enter", "open repo · check out branch · open file"),
                 k("n  F2  D", "Branches: new, rename, delete branch"),
                 k("/", "Branches: search (Esc clears)"),
@@ -2749,10 +2911,41 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 ),
                 k(",", "settings"),
                 k("q  Ctrl+C", "quit"),
-                Line::raw(""),
-                Line::styled("Press any key or click Close.", theme::dim()),
             ];
-            f.render_widget(Paragraph::new(lines), inner);
+            // Default-size terminals (30 rows) can't show it all: scroll.
+            let view = Rect {
+                height: inner.height.saturating_sub(2),
+                ..inner
+            };
+            let len = lines.len();
+            let h = view.height as usize;
+            app.help_scroll = app.help_scroll.min(len.saturating_sub(h));
+            let top = app.help_scroll;
+            let text = Rect {
+                width: view.width.saturating_sub(u16::from(len > h)),
+                ..view
+            };
+            f.render_widget(Paragraph::new(lines).scroll((top as u16, 0)), text);
+            cx.scroll(view, ScrollId::Help);
+            cx.vbar(
+                f,
+                view,
+                ScrollId::Help,
+                len,
+                h,
+                top,
+                Style::default().fg(theme::TEXT_DIM),
+            );
+            let foot = if len > h {
+                "↑ ↓ PgUp PgDn scroll · any other key closes"
+            } else {
+                "Press any key or click Close."
+            };
+            let fr = row(inner, inner.height.saturating_sub(1));
+            f.render_widget(
+                Paragraph::new(Line::styled(foot, theme::dim()).right_aligned()),
+                fr,
+            );
             cx.buttons(
                 f,
                 row(inner, inner.height.saturating_sub(1)),
@@ -2974,5 +3167,20 @@ fn draw_rewrite(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             Paragraph::new(Span::styled(hint, theme::dim())),
             Rect::new(footer.x + footer.width - hw, footer.y, hw, 1),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::code_window;
+
+    #[test]
+    fn code_window_marks_cut_ends() {
+        assert_eq!(code_window("hello", 0, 10), " hello");
+        assert_eq!(code_window("hello world", 0, 5), " hell›");
+        assert_eq!(code_window("hello world", 6, 5), "‹world");
+        assert_eq!(code_window("hello world", 3, 4), "‹lo ›");
+        assert_eq!(code_window("a\tb", 0, 5), " a·b");
+        assert_eq!(code_window("abc", 9, 5), "‹");
     }
 }

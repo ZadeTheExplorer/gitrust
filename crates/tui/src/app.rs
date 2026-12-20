@@ -2,17 +2,19 @@
 //! keys, mouse clicks (via hit regions recorded during rendering), worker
 //! results and background tasks.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::compare::{self, Comparison};
 use gitrust_core::git_ops::{
-    self, CommitInfo, FileChange, FileDiff, LineKind, Snapshot, StashInfo, repo_name_from_url,
+    self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot, StashInfo,
+    repo_name_from_url,
 };
 use gitrust_core::github::{self, GhRepo, TokenSource};
 use gitrust_core::ide;
+use gitrust_core::partial::{Reload, Selection};
 use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
 use gitrust_core::scan::scan_for_repos;
 use gitrust_core::state::{AppState, NoRepoAction, RepoEntry, normalize};
@@ -91,6 +93,10 @@ pub enum Confirmed {
     Discard(Vec<String>),
     DropStash(usize),
     AbortOp,
+    Rebase(String),
+    DeleteBranch(String),
+    /// The branch has commits found nowhere else; delete anyway.
+    ForceDeleteBranch(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +138,12 @@ pub enum Action {
     Activate(ListId, usize),
     ToggleFile(usize),
     ToggleAll,
+    /// Diff line index: move the diff cursor there.
+    DiffCursor(usize),
+    /// Diff line index: include/leave out that changed line.
+    ToggleLine(usize),
+    /// Diff line index: include/leave out the hunk containing it.
+    ToggleHunk(usize),
     FocusCommit,
     FocusDescription,
     FocusRepoFilter,
@@ -168,6 +180,10 @@ pub enum Action {
     NewBranch,
     CheckoutSelected,
     CompareSelected,
+    MergeSelected,
+    RebaseSelected,
+    RenameSelected,
+    DeleteSelected,
     // Compare
     PickSide(Side),
     SwapSides,
@@ -195,6 +211,7 @@ pub enum InputKind {
     CloneUrl,
     CloneDest { url: String },
     NewBranch,
+    RenameBranch { old: String },
     Editor,
     CloneRoot,
     GithubToken,
@@ -336,7 +353,11 @@ pub struct App {
     snap_gen: u64,
     snap_inflight: bool,
     last_refresh: Instant,
-    pub excluded: HashSet<String>,
+    /// Files and lines picked for the next commit.
+    pub sel: Selection,
+    /// Arrow keys move a line cursor in the diff (for picking lines).
+    pub diff_focus: bool,
+    pub diff_cursor: usize,
     pub files_sel: Sel,
     pub diff: Option<Result<FileDiff, String>>,
     diff_gen: u64,
@@ -441,7 +462,9 @@ impl App {
             snap_gen: 0,
             snap_inflight: false,
             last_refresh: Instant::now(),
-            excluded: HashSet::new(),
+            sel: Selection::default(),
+            diff_focus: false,
+            diff_cursor: 0,
             files_sel: Sel::default(),
             diff: None,
             diff_gen: 0,
@@ -556,7 +579,8 @@ impl App {
         self.focus = Focus::None;
         self.snapshot = None;
         self.snapshot_error = None;
-        self.excluded.clear();
+        self.sel.clear();
+        self.diff_focus = false;
         self.files_sel = Sel::default();
         self.diff = None;
         self.diff_for = None;
@@ -625,6 +649,7 @@ impl App {
         }
         if self.diff_for.as_deref() != Some(file.as_str()) {
             self.diff_scroll = 0;
+            self.diff_cursor = 0;
         }
         self.diff_for = Some(file.clone());
         self.diff_gen += 1;
@@ -838,6 +863,23 @@ impl App {
                 self.run_op(Op::StashDrop, Job::StashDrop { repo, index })
             }
             Confirmed::AbortOp => self.run_op(Op::AbortOp, Job::AbortOp { repo }),
+            Confirmed::Rebase(onto) => self.run_op(Op::Rebase, Job::Rebase { repo, onto }),
+            Confirmed::DeleteBranch(name) => self.run_op(
+                Op::DeleteBranch,
+                Job::DeleteBranch {
+                    repo,
+                    name,
+                    force: false,
+                },
+            ),
+            Confirmed::ForceDeleteBranch(name) => self.run_op(
+                Op::DeleteBranch,
+                Job::DeleteBranch {
+                    repo,
+                    name,
+                    force: true,
+                },
+            ),
         }
     }
 
@@ -895,9 +937,7 @@ impl App {
                 self.snap_inflight = false;
                 match result {
                     Ok(snap) => {
-                        let paths: HashSet<&str> =
-                            snap.changes.iter().map(|c| c.path.as_str()).collect();
-                        self.excluded.retain(|p| paths.contains(p.as_str()));
+                        self.sel.retain(&snap.changes);
                         self.files_sel.clamp(snap.changes.len());
                         self.branches_sel.clamp(snap.branches.len());
                         let head_changed = self.cmp_head.is_none();
@@ -920,6 +960,18 @@ impl App {
             }
             Event::Diff { generation, result } => {
                 if generation == self.diff_gen {
+                    if let Ok(d) = &result {
+                        if self.sel.diff_loaded(d) == Reload::Reset {
+                            self.notify(
+                                format!(
+                                    "{} changed on disk: line picks cleared, file unchecked",
+                                    d.path
+                                ),
+                                true,
+                            );
+                        }
+                        self.diff_cursor = self.diff_cursor.min(d.lines.len().saturating_sub(1));
+                    }
                     self.diff = Some(result);
                 }
             }
@@ -989,12 +1041,13 @@ impl App {
                 match result {
                     Ok(msg) => {
                         if op == Op::Commit {
+                            self.sel.clear_partials();
                             self.commit_msg.clear();
                             self.commit_desc.clear();
                             self.amend = false;
                             self.focus = Focus::None;
                         }
-                        if op == Op::Checkout || op == Op::CreateBranch {
+                        if matches!(op, Op::Checkout | Op::CreateBranch | Op::RenameBranch) {
                             self.cmp_head = None; // follow the new HEAD
                         }
                         if op == Op::RewriteCommits && matches!(self.modal, Some(Modal::Rewrite)) {
@@ -1043,6 +1096,28 @@ impl App {
                     }
                     Err(e) => self.rewrite.error = Some(e),
                 }
+            }
+            Event::BranchDeleted(result) => {
+                self.busy = None;
+                self.progress = None;
+                match result {
+                    Ok(DeleteOutcome::Deleted(msg)) => self.notify(msg, false),
+                    Ok(DeleteOutcome::Unmerged { name, commits }) => self.confirm(
+                        "Delete unmerged branch?",
+                        vec![
+                            format!(
+                                "{name} has {commits} commit{} that are not on the current branch or its upstream.",
+                                if commits == 1 { "" } else { "s" }
+                            ),
+                            "Deleting it loses them.".into(),
+                        ],
+                        "Delete anyway",
+                        Confirmed::ForceDeleteBranch(name),
+                    ),
+                    Err(e) => self.notify(format!("Delete failed: {e}"), true),
+                }
+                self.snap_inflight = false;
+                self.refresh();
             }
             Event::Cloned(result) => {
                 self.busy = None;
@@ -1251,6 +1326,104 @@ impl App {
         );
     }
 
+    fn selected_branch(&self) -> Option<git_ops::BranchInfo> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.branches.get(self.branches_sel.selected))
+            .cloned()
+    }
+
+    /// Branch to merge/rebase with: another branch, with a branch checked
+    /// out and no merge or rebase already open.
+    fn other_branch_for(&mut self, verb: &str) -> Option<(PathBuf, String, String)> {
+        let repo = self.repo.clone()?;
+        let b = self.selected_branch()?;
+        let snap = self.snapshot.as_ref()?;
+        let Some(current) = snap.head_branch.clone() else {
+            self.notify(format!("Check out a branch before you {verb}"), true);
+            return None;
+        };
+        if snap.state_note.is_some() {
+            self.notify("Finish or abort the operation in progress first", true);
+            return None;
+        }
+        if b.is_head {
+            self.notify(
+                format!("Pick another branch to {verb} with {current}"),
+                true,
+            );
+            return None;
+        }
+        Some((repo, b.name, current))
+    }
+
+    fn merge_selected(&mut self) {
+        if let Some((repo, branch, _)) = self.other_branch_for("merge") {
+            self.run_op(Op::Merge, Job::Merge { repo, branch });
+        }
+    }
+
+    fn rebase_selected(&mut self) {
+        let Some((_, onto, current)) = self.other_branch_for("rebase") else {
+            return;
+        };
+        let pushed = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.upstream.is_some() && s.head_pushed);
+        let mut lines = vec![
+            format!("Replay the commits of {current} on top of {onto}?"),
+            "This rewrites those commits.".into(),
+        ];
+        if pushed {
+            lines.push(format!(
+                "{current} is already pushed, so you will have to force push afterwards."
+            ));
+        }
+        self.confirm("Rebase branch?", lines, "Rebase", Confirmed::Rebase(onto));
+    }
+
+    fn rename_selected(&mut self) {
+        let Some(b) = self.selected_branch() else {
+            return;
+        };
+        if b.is_remote {
+            self.notify("Only local branches can be renamed", true);
+            return;
+        }
+        self.open_input(
+            InputKind::RenameBranch {
+                old: b.name.clone(),
+            },
+            &format!("Rename {}", b.name),
+            "New branch name",
+            b.name,
+        );
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(b) = self.selected_branch() else {
+            return;
+        };
+        if b.is_remote {
+            self.notify("Only local branches can be deleted here", true);
+            return;
+        }
+        if b.is_head {
+            self.notify("You can't delete the branch you have checked out", true);
+            return;
+        }
+        self.confirm(
+            "Delete branch?",
+            vec![
+                format!("Delete the local branch {}?", b.name),
+                "Its remote branch, if any, is kept.".into(),
+            ],
+            "Delete",
+            Confirmed::DeleteBranch(b.name),
+        );
+    }
+
     fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.focus = Focus::None;
@@ -1378,19 +1551,36 @@ impl App {
             Action::ToggleFile(i) => {
                 if let Some(f) = self.snapshot.as_ref().and_then(|s| s.changes.get(i)) {
                     let p = f.path.clone();
-                    if !self.excluded.remove(&p) {
-                        self.excluded.insert(p);
-                    }
+                    self.sel.toggle_file(&p);
                 }
+                self.diff_focus = false;
                 self.files_sel.set(i);
                 self.request_diff(false);
             }
             Action::ToggleAll => {
                 if let Some(s) = &self.snapshot {
-                    if self.excluded.is_empty() {
-                        self.excluded = s.changes.iter().map(|c| c.path.clone()).collect();
+                    self.sel.toggle_all(&s.changes);
+                }
+            }
+            Action::DiffCursor(i) => {
+                self.diff_focus = true;
+                self.diff_cursor = i;
+            }
+            Action::ToggleLine(i) | Action::ToggleHunk(i) => {
+                self.diff_focus = true;
+                self.diff_cursor = i;
+                if !self.can_pick_lines() {
+                    self.notify(
+                        "Lines can't be picked in this file (binary, too large or conflicted)",
+                        true,
+                    );
+                    return;
+                }
+                if let Some(Ok(d)) = &self.diff {
+                    if matches!(action, Action::ToggleHunk(_)) {
+                        self.sel.toggle_hunk(d, i);
                     } else {
-                        self.excluded.clear();
+                        self.sel.toggle_line(d, i);
                     }
                 }
             }
@@ -1648,6 +1838,10 @@ impl App {
                 String::new(),
             ),
             Action::CheckoutSelected => self.checkout_selected(),
+            Action::MergeSelected => self.merge_selected(),
+            Action::RebaseSelected => self.rebase_selected(),
+            Action::RenameSelected => self.rename_selected(),
+            Action::DeleteSelected => self.delete_selected(),
             Action::CompareSelected => {
                 let Some(snap) = &self.snapshot else { return };
                 let Some(b) = snap.branches.get(self.branches_sel.selected) else { return };
@@ -1769,6 +1963,7 @@ impl App {
             ListId::Repos => self.repos_sel.set(i),
             ListId::Files => {
                 self.files_sel.set(i);
+                self.diff_focus = false;
                 self.request_diff(false);
             }
             ListId::Branches => self.branches_sel.set(i),
@@ -1817,18 +2012,12 @@ impl App {
             self.notify("Write a commit summary first", true);
             return;
         }
-        let include: Vec<String> = self
+        let (include, partial) = self
             .snapshot
             .as_ref()
-            .map(|s| {
-                s.changes
-                    .iter()
-                    .filter(|c| !self.excluded.contains(&c.path))
-                    .map(|c| c.path.clone())
-                    .collect()
-            })
+            .map(|s| self.sel.commit_payload(&s.changes))
             .unwrap_or_default();
-        if include.is_empty() && !self.amend {
+        if include.is_empty() && partial.is_empty() && !self.amend {
             self.notify("No files selected to commit", true);
             return;
         }
@@ -1842,6 +2031,7 @@ impl App {
             Job::Commit {
                 repo,
                 include,
+                partial,
                 message: msg,
                 amend: self.amend,
             },
@@ -1905,6 +2095,15 @@ impl App {
                             return;
                         }
                         self.run_op(Op::CreateBranch, Job::CreateBranch { repo, name: v });
+                    }
+                    InputKind::RenameBranch { old } => {
+                        let Some(repo) = self.repo.clone() else {
+                            return;
+                        };
+                        if v.is_empty() || v == old {
+                            return;
+                        }
+                        self.run_op(Op::RenameBranch, Job::RenameBranch { repo, old, new: v });
                     }
                     InputKind::Editor => {
                         self.state.editor = (!v.is_empty()).then_some(v);
@@ -2103,6 +2302,9 @@ impl App {
 
     fn on_repo_key(&mut self, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if self.tab == Tab::Changes && self.diff_focus && self.on_diff_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('1') => return self.set_tab(Tab::Changes),
             KeyCode::Char('2') => return self.set_tab(Tab::Branches),
@@ -2142,6 +2344,7 @@ impl App {
                     KeyCode::Char(' ') => {
                         self.do_action(Action::ToggleFile(self.files_sel.selected))
                     }
+                    KeyCode::Right | KeyCode::Char('l') => self.focus_diff(),
                     KeyCode::Char('a') => self.do_action(Action::ToggleAll),
                     KeyCode::Char('A') => self.do_action(Action::ToggleAmend),
                     KeyCode::Char('c') => self.focus = Focus::Commit,
@@ -2162,6 +2365,10 @@ impl App {
                     KeyCode::Enter => self.checkout_selected(),
                     KeyCode::Char('n') => self.do_action(Action::NewBranch),
                     KeyCode::Char('c') => self.do_action(Action::CompareSelected),
+                    KeyCode::Char('m') => self.do_action(Action::MergeSelected),
+                    KeyCode::Char('R') => self.do_action(Action::RebaseSelected),
+                    KeyCode::F(2) => self.do_action(Action::RenameSelected),
+                    KeyCode::Char('D') | KeyCode::Delete => self.do_action(Action::DeleteSelected),
                     _ => {}
                 }
             }
@@ -2242,6 +2449,105 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether lines of the shown diff can be picked.
+    pub fn can_pick_lines(&self) -> bool {
+        let Some(Ok(d)) = &self.diff else {
+            return false;
+        };
+        d.lines_selectable()
+            && self
+                .selected_file()
+                .is_some_and(|f| f.path == d.path && f.kind != ChangeKind::Conflicted)
+    }
+
+    fn focus_diff(&mut self) {
+        let Some(Ok(d)) = &self.diff else { return };
+        if d.lines.is_empty() {
+            return;
+        }
+        self.diff_focus = true;
+        // Start on the first change at or below the top of the view.
+        let from = self.diff_scroll.min(d.lines.len() - 1);
+        if self.diff_cursor < self.diff_scroll
+            || self.diff_cursor >= self.diff_scroll + self.diff_height.max(1)
+        {
+            self.diff_cursor = (from..d.lines.len())
+                .find(|&i| d.lines[i].line_ref().is_some())
+                .unwrap_or(from);
+        }
+        self.follow_cursor();
+    }
+
+    /// Scrolls the diff so the cursor row is visible.
+    fn follow_cursor(&mut self) {
+        let h = self.diff_height.max(1);
+        if self.diff_cursor < self.diff_scroll {
+            self.diff_scroll = self.diff_cursor;
+        } else if self.diff_cursor >= self.diff_scroll + h {
+            self.diff_scroll = self.diff_cursor + 1 - h;
+        }
+    }
+
+    /// Keys while the diff has the line cursor. Returns true if handled.
+    fn on_diff_key(&mut self, key: KeyEvent) -> bool {
+        let Some(Ok(d)) = &self.diff else {
+            self.diff_focus = false;
+            return false;
+        };
+        let n = d.lines.len();
+        let page = self.diff_height.max(1);
+        let cur = self.diff_cursor.min(n.saturating_sub(1));
+        let hunk = |fwd: bool| -> Option<usize> {
+            if fwd {
+                (cur + 1..n).find(|&i| d.lines[i].kind == LineKind::Hunk)
+            } else {
+                (0..cur).rev().find(|&i| d.lines[i].kind == LineKind::Hunk)
+            }
+        };
+        let (next_hunk, prev_hunk) = match key.code {
+            KeyCode::Char(']' | '}') => (hunk(true), None),
+            KeyCode::Char('[' | '{') => (None, hunk(false)),
+            _ => (None, None),
+        };
+        let line_no = d.lines.get(cur).and_then(|l| l.new_no.or(l.old_no));
+        let target = match key.code {
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                self.diff_focus = false;
+                return true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => Some(cur.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => Some((cur + 1).min(n.saturating_sub(1))),
+            KeyCode::PageUp | KeyCode::Char('K') => Some(cur.saturating_sub(page)),
+            KeyCode::PageDown | KeyCode::Char('J') => Some((cur + page).min(n.saturating_sub(1))),
+            KeyCode::Home | KeyCode::Char('g') => Some(0),
+            KeyCode::End | KeyCode::Char('G') => Some(n.saturating_sub(1)),
+            KeyCode::Char(']' | '}') => next_hunk,
+            KeyCode::Char('[' | '{') => prev_hunk,
+            KeyCode::Char(' ') => {
+                self.do_action(Action::ToggleLine(cur));
+                // Step on, so space can sweep through a block of lines.
+                Some((cur + 1).min(n.saturating_sub(1)))
+            }
+            KeyCode::Char('a') => {
+                self.do_action(Action::ToggleHunk(cur));
+                return true;
+            }
+            KeyCode::Enter => {
+                let line = line_no;
+                if let (Some(repo), Some(f)) = (self.repo.clone(), self.diff_for.clone()) {
+                    self.open_in_editor(repo.join(f), line);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        if let Some(t) = target {
+            self.diff_cursor = t;
+            self.follow_cursor();
+        }
+        true
     }
 
     fn on_modal_key(&mut self, key: KeyEvent) {

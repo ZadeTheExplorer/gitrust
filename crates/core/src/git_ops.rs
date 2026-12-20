@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::partial::PartialFile;
 use git2::{
     BranchType, CredentialType, Delta, DiffOptions, ErrorClass, ErrorCode, FetchOptions,
     PushOptions, RemoteCallbacks, Repository, Status, StatusOptions,
@@ -122,6 +123,9 @@ pub struct FileDiff {
     pub truncated: bool,
     /// Longest line in chars, so the view can size horizontal scrolling.
     pub max_line_len: usize,
+    /// Set for work-tree diffs whose lines can be picked for a commit
+    /// (see [`crate::partial`]); `None` for history/compare diffs.
+    pub fingerprint: Option<String>,
 }
 
 /// Hard cap on diff lines kept in memory; beyond this the diff is truncated.
@@ -296,9 +300,10 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
 // Diff
 // ---------------------------------------------------------------------------
 
-/// Diff of one file: HEAD → working tree (what the commit would contain).
-pub fn file_diff(repo_path: &Path, file: &str) -> Result<FileDiff> {
-    let repo = Repository::open(repo_path).map_err(err)?;
+/// HEAD → working tree diff of one file. Line picking (see
+/// [`crate::partial`]) relies on the view and the commit using these exact
+/// options, so both go through here.
+pub(crate) fn workdir_diff<'r>(repo: &'r Repository, file: &str) -> Result<git2::Diff<'r>> {
     let head_tree = match repo.head() {
         Ok(h) => Some(h.peel_to_tree().map_err(err)?),
         Err(_) => None,
@@ -310,10 +315,24 @@ pub fn file_diff(repo_path: &Path, file: &str) -> Result<FileDiff> {
         .recurse_untracked_dirs(true)
         .show_untracked_content(true)
         .context_lines(3);
-    let diff = repo
-        .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
-        .map_err(err)?;
-    render_diff(&diff, file)
+    repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
+        .map_err(err)
+}
+
+/// Diff of one file: HEAD → working tree (what the commit would contain).
+pub fn file_diff(repo_path: &Path, file: &str) -> Result<FileDiff> {
+    let repo = Repository::open(repo_path).map_err(err)?;
+    let diff = workdir_diff(&repo, file)?;
+    let mut out = render_diff(&diff, file)?;
+    // Conflicted files have entries in stages 1-3 of the index.
+    let conflicted = repo
+        .index()
+        .is_ok_and(|i| (1..=3).any(|stage| i.get_path(Path::new(file), stage).is_some()));
+    let has_changes = out.lines.iter().any(|l| l.line_ref().is_some());
+    if !out.binary && !out.truncated && !conflicted && has_changes {
+        out.fingerprint = Some(crate::partial::fingerprint(&repo, file));
+    }
+    Ok(out)
 }
 
 pub(crate) fn render_diff(diff: &git2::Diff, file: &str) -> Result<FileDiff> {
@@ -407,15 +426,34 @@ pub(crate) fn render_diff(diff: &git2::Diff, file: &str) -> Result<FileDiff> {
 /// from the work tree, every other path is reset to HEAD in the index, then
 /// the index is committed.
 pub fn commit(repo_path: &Path, include: &[String], message: &str, amend: bool) -> Result<String> {
+    commit_partial(repo_path, include, &[], message, amend)
+}
+
+/// Like [`commit`], plus files of which only some lines are included.
+/// Only those files are re-diffed; whole files are staged as before.
+pub fn commit_partial(
+    repo_path: &Path,
+    include: &[String],
+    partial: &[PartialFile],
+    message: &str,
+    amend: bool,
+) -> Result<String> {
     if message.trim().is_empty() {
         return Err("Commit message is empty".into());
     }
-    if include.is_empty() && !amend {
+    if include.is_empty() && partial.is_empty() && !amend {
         return Err("No files selected".into());
     }
     let repo = Repository::open(repo_path).map_err(err)?;
     let workdir = repo.workdir().ok_or("bare repository")?.to_path_buf();
     let head_commit = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+
+    // Build partial blobs before touching the index, so a stale pick
+    // fails without side effects.
+    let mut partial_blobs = Vec::with_capacity(partial.len());
+    for p in partial {
+        partial_blobs.push(crate::partial::build_partial_blob(&repo, p)?);
+    }
 
     // Unstage everything first so only the checked files end up committed.
     match &head_commit {
@@ -438,6 +476,9 @@ pub fn commit(repo_path: &Path, include: &[String], message: &str, amend: bool) 
             // Deleted in work tree.
             let _ = index.remove_path(rel);
         }
+    }
+    for (p, blob) in partial.iter().zip(&partial_blobs) {
+        stage_buffer(&repo, &mut index, &workdir, &p.path, blob)?;
     }
     index.write().map_err(err)?;
     let tree_id = index.write_tree().map_err(err)?;
@@ -492,6 +533,65 @@ pub fn commit(repo_path: &Path, include: &[String], message: &str, amend: bool) 
         repo.cleanup_state().map_err(err)?;
     }
     Ok(format!("Committed {}", &oid.to_string()[..8]))
+}
+
+/// Stages `content` as `path` without touching the work tree.
+fn stage_buffer(
+    repo: &Repository,
+    index: &mut git2::Index,
+    workdir: &Path,
+    path: &str,
+    content: &[u8],
+) -> Result<()> {
+    let rel = Path::new(path);
+    let head_mode = repo
+        .head()
+        .ok()
+        .and_then(|h| h.peel_to_tree().ok())
+        .and_then(|t| t.get_path(rel).ok())
+        .map(|e| e.filemode() as u32);
+    let mode = match workdir.join(rel).symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!("{path}: can't pick lines of a symlink"));
+        }
+        Ok(m) => file_mode(&m).or(head_mode),
+        Err(_) => head_mode,
+    }
+    .unwrap_or(0o100644);
+    // Zeroed stat data: git must re-read the work tree file, since its
+    // content differs from what is staged.
+    let entry = git2::IndexEntry {
+        ctime: git2::IndexTime::new(0, 0),
+        mtime: git2::IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id: git2::Oid::ZERO_SHA1,
+        flags: 0,
+        flags_extended: 0,
+        path: path.as_bytes().to_vec(),
+    };
+    index
+        .add_frombuffer(&entry, content)
+        .map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(unix)]
+fn file_mode(m: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(if m.permissions().mode() & 0o111 != 0 {
+        0o100755
+    } else {
+        0o100644
+    })
+}
+
+#[cfg(not(unix))]
+fn file_mode(_: &std::fs::Metadata) -> Option<u32> {
+    None // no exec bit to read; keep HEAD's mode
 }
 
 pub fn discard(repo_path: &Path, paths: &[String]) -> Result<String> {

@@ -17,6 +17,8 @@ GPU-rendered UI and all git work done off the UI thread.
 
 ![history view](docs/history.png)
 
+![compare view](docs/gui-compare.png)
+
 ## Features (MVP)
 
 - **Repositories**: add existing repos (folder picker, pasted path, or `gitrust <path>`), create new ones, switch between them. The list is remembered.
@@ -25,6 +27,7 @@ GPU-rendered UI and all git work done off the UI thread.
 - **Diff view**: HEAD → working tree, with line numbers. Long diffs scroll smoothly because only visible rows are drawn.
 - **Commit**: summary + description, `Ctrl/⌘ + Enter` to commit. **Amend** the last commit (message and/or files) and **Undo** it (changes go back to your working tree, message back in the commit box). Both are disabled once the commit is pushed.
 - **History**: commit list for the current branch (paged 500 at a time), with each commit's files and diffs. Right-click to copy a SHA.
+- **Compare**: the Compare tab compares any two branches (local or remote). Pick a base and a compare branch, or swap them, and see commits ahead/behind, changed files with `+/−` line counts, each file's diff, and both sides' commits. The compare side follows the checked-out branch until you pick one. Right-click a branch in the branch list and choose "Compare with …" to jump there. Uses the merge base like a pull request does.
 - **Stash**: stash all changes (including new files), then restore or discard from the sidebar.
 - **Clone**: from any URL, type GitHub shorthand like `owner/repo`, or pick from your repositories on a signed-in account ("From account" tab).
 - **Accounts**: sign in to GitHub and to GitLab (gitlab.com or a self-hosted server) from the Accounts window. See [Accounts and sign-in](#accounts-and-sign-in).
@@ -146,4 +149,4 @@ Why not SQLite for credentials: a token in a local database file is readable by 
 
 ## Not yet
 
-Desktop app: branch compare (in the core; only the TUI shows it so far). TUI: commit inspector, undo, stash (in the core; desktop-only so far). Both: partial (line/hunk) staging, merge-conflict UI, revert / cherry-pick, tags, PR/MR creation.
+TUI: commit inspector, undo, stash (in the core; desktop-only so far). Both: partial (line/hunk) staging, merge-conflict UI, revert / cherry-pick, tags, PR/MR creation.

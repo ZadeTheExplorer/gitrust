@@ -43,6 +43,7 @@ enum Tab {
     #[default]
     Changes,
     History,
+    Compare,
 }
 
 const HISTORY_PAGE: usize = 500;
@@ -65,6 +66,7 @@ struct HistoryState {
 }
 
 mod accounts;
+mod compare;
 /// The "Edit unpushed commits" window: reorder, squash, reword, drop.
 #[derive(Default)]
 struct RewriteState {
@@ -131,6 +133,7 @@ enum BranchAction {
     Rebase(String),
     Rename(String),
     Delete(String),
+    Compare(String),
 }
 
 #[derive(Default)]
@@ -197,6 +200,7 @@ pub struct GitrustApp {
     acct: AccountsUi,
     rewrite: RewriteState,
     rename: RenameDialog,
+    cmp: compare::CompareState,
 }
 
 impl GitrustApp {
@@ -249,6 +253,7 @@ impl GitrustApp {
             },
             acct: AccountsUi::default(),
             rename: RenameDialog::default(),
+            cmp: compare::CompareState::default(),
         };
         // Allow `gitrust <path>` to open/add a repository directly.
         if let Some(arg) = launch.repo {
@@ -386,6 +391,7 @@ impl GitrustApp {
         self.popup = Popup::None;
         self.hist = HistoryState::default();
         self.rewrite = RewriteState::default();
+        self.cmp = compare::CompareState::default();
         self.amend = false;
         self.refresh();
     }
@@ -396,6 +402,20 @@ impl GitrustApp {
         } else {
             self.persisted.repos.push(path);
             self.switch_repo(self.persisted.repos.len() - 1);
+        }
+    }
+
+    /// Opens the repository's page on GitHub / GitLab in the browser.
+    fn open_web(&mut self) {
+        let Some(snap) = &self.snapshot else { return };
+        let result = match &snap.web_url {
+            Some(url) => gitrust_core::web::open_in_browser(url),
+            None if !snap.has_remote => Err("This repository has no remote".into()),
+            None => Err("The remote is not on a web host (local path or unknown URL)".into()),
+        };
+        match result {
+            Ok(m) => self.notify(m, false),
+            Err(e) => self.notify(e, true),
         }
     }
 
@@ -482,6 +502,7 @@ impl GitrustApp {
                         }
                         Err(e) => self.notify(e, true),
                     }
+                    self.compare_invalidate();
                     self.refresh();
                 }
                 Event::History { generation, result } => {
@@ -611,7 +632,10 @@ impl GitrustApp {
                 {
                     self.acct.repos = Some(result);
                 }
-                // Compare is only requested by the TUI so far.
+                Event::Compare { generation, result } => self.on_compare(generation, result),
+                Event::CompareDiff { generation, result } => {
+                    self.on_compare_diff(generation, result)
+                }
                 _ => {}
             }
         }
@@ -658,6 +682,17 @@ impl GitrustApp {
                     Popup::Branches
                 };
                 self.branch_filter.clear();
+            }
+
+            let mut open_web = false;
+            if let Some(url) = &snap.web_url {
+                let btn = egui::Button::new(RichText::new("View on web").color(theme::TEXT_DIM))
+                    .frame(false)
+                    .min_size(vec2(0.0, 30.0));
+                open_web = ui
+                    .add(btn)
+                    .on_hover_text(format!("{url}  (Ctrl+Shift+G)"))
+                    .clicked();
             }
 
             let (caption, label, action) = sync_action(snap);
@@ -722,6 +757,9 @@ impl GitrustApp {
                     }
                 }
             });
+            if open_web {
+                self.open_web();
+            }
             if let (Some(op), Some(repo)) = (start, repo) {
                 let job = match op {
                     Op::Pull => Job::Pull { repo },
@@ -924,6 +962,16 @@ impl GitrustApp {
                                     action = Some(BranchAction::Rebase(b.name.clone()));
                                     ui.close();
                                 }
+                                if ui
+                                    .add_enabled(
+                                        other,
+                                        egui::Button::new(format!("Compare with {current_label}")),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(BranchAction::Compare(b.name.clone()));
+                                    ui.close();
+                                }
                                 if !b.is_remote {
                                     ui.separator();
                                     if ui
@@ -967,7 +1015,7 @@ impl GitrustApp {
                 });
                 ui.label(
                     RichText::new(format!(
-                        "New branches start from {}. Right-click a branch to merge, rebase, rename or delete it.",
+                        "New branches start from {}. Right-click a branch to merge, rebase, compare, rename or delete it.",
                         snap.head_desc
                     ))
                     .small()
@@ -1005,6 +1053,7 @@ impl GitrustApp {
                     }
                 }
                 BranchAction::Delete(name) => self.confirm = Some(Confirm::DeleteBranch(name)),
+                BranchAction::Compare(name) => self.open_compare(name),
             }
             return;
         }
@@ -1704,7 +1753,11 @@ impl GitrustApp {
         let n_changes = self.snapshot.as_ref().map_or(0, |s| s.changes.len());
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
         let mut x = bar.left() + 10.0;
-        for (tab, label) in [(Tab::Changes, "Changes"), (Tab::History, "History")] {
+        for (tab, label) in [
+            (Tab::Changes, "Changes"),
+            (Tab::History, "History"),
+            (Tab::Compare, "Compare"),
+        ] {
             let sel = self.tab == tab;
             let font = theme::semibold(theme::SIZE_BODY);
             let color = if sel { theme::TEXT } else { theme::TEXT_DIM };
@@ -2320,6 +2373,9 @@ impl eframe::App for GitrustApp {
         if ctx.input(|i| i.key_pressed(Key::F5) || (i.modifiers.command && i.key_pressed(Key::R))) {
             self.refresh();
         }
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::G)) {
+            self.open_web();
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.popup = Popup::None;
         }
@@ -2387,6 +2443,7 @@ impl eframe::App for GitrustApp {
                     match self.tab {
                         Tab::Changes => self.changes_panel(ui),
                         Tab::History => self.history_panel(ui),
+                        Tab::Compare => self.compare_panel(ui),
                     }
                 });
             egui::CentralPanel::default()
@@ -2394,6 +2451,7 @@ impl eframe::App for GitrustApp {
                 .show(ui, |ui| match self.tab {
                     Tab::Changes => self.diff_view(ui),
                     Tab::History => self.commit_view(ui),
+                    Tab::Compare => self.compare_view(ui),
                 });
         }
 
@@ -2752,7 +2810,7 @@ fn draw_diff(
     let cb_w = if pick.is_some() { 22.0 } else { 0.0 };
     let gutter = 92.0 + cb_w;
     let mut picked = None;
-    let content_w = (gutter + diff.max_line_len as f32 * char_w + 24.0).max(ui.available_width());
+    let content_w = (gutter + diff.max_line_cols as f32 * char_w + 24.0).max(ui.available_width());
 
     ui.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::both()

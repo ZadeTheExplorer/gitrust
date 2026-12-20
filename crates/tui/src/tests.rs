@@ -236,6 +236,42 @@ fn double_click_branch_checks_it_out_and_wheel_scrolls() {
     assert_eq!(h.app.history_sel.selected, 0);
 }
 
+static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn record_url(url: &str) -> Result<String, String> {
+    OPENED.lock().unwrap().push(url.to_string());
+    Ok(format!("Opened {url}"))
+}
+
+#[test]
+fn view_on_web_opens_the_remote_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    let mut h = Harness::new(AppState::default());
+    h.app.open_url = record_url;
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    // No remote: the button is there but does nothing.
+    assert!(h.screen().lines().next().unwrap().contains(" Web "));
+    h.typ("w");
+    assert!(OPENED.lock().unwrap().is_empty());
+
+    git2::Repository::open(&root)
+        .unwrap()
+        .remote("origin", "git@gitlab.corp.example:team/sub/app.git")
+        .unwrap();
+    h.app.do_action(Action::Refresh);
+    h.wait("web url", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.web_url.is_some())
+    });
+    h.click(|a| *a == Action::OpenWeb);
+    h.typ("w");
+    assert_eq!(
+        *OPENED.lock().unwrap(),
+        ["https://gitlab.corp.example/team/sub/app"; 2]
+    );
+}
+
 #[test]
 fn non_repo_folder_asks_and_remembers() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1058,4 +1094,218 @@ fn pick_lines_and_hunks_then_commit() {
         a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 1)
     });
     assert_eq!(h.app.sel.file("a.txt"), Check::All);
+}
+
+fn mouse(h: &mut Harness, kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) {
+    h.app.on_mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers,
+    });
+}
+
+/// Windows Terminal opens at 120x30. At that size the diff must pan
+/// sideways, the pane border must drag, and scrollbars must drag.
+#[test]
+fn default_terminal_size_pans_resizes_and_drags_scrollbars() {
+    use crate::app::{Axis, ScrollId};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    let long = format!("start {} END", "x".repeat(150));
+    let mut work: String = (1..=80).map(|i| format!("line {i}\n")).collect();
+    work.push_str(&long);
+    work.push('\n');
+    fs::write(root.join("a.txt"), &work).unwrap();
+
+    let mut h = Harness::new(AppState::default());
+    h.term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    h.app.open_repo(root.clone());
+    h.wait(
+        "diff",
+        |a| matches!(&a.diff, Some(Ok(d)) if !d.lines.is_empty()),
+    );
+    h.draw();
+
+    // Sideways: the long line is cut with a marker, and there is a bar.
+    let hbar = *h
+        .app
+        .bars
+        .iter()
+        .find(|b| b.axis == Axis::Horizontal && b.id == ScrollId::Diff)
+        .expect("horizontal scrollbar");
+    let vbar = *h
+        .app
+        .bars
+        .iter()
+        .find(|b| b.axis == Axis::Vertical && b.id == ScrollId::Diff)
+        .expect("vertical diff scrollbar");
+    h.app.diff_scroll = 80;
+    let s = h.screen();
+    assert!(s.contains("start xxx") && s.contains('›'), "{s}");
+    assert!(!s.contains("END"), "{s}");
+    for _ in 0..30 {
+        h.app
+            .on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    }
+    let s = h.screen();
+    assert!(s.contains("xxx END") && s.contains('‹'), "{s}");
+    assert_eq!(h.app.diff_hscroll, hbar.max, "clamped at the far end");
+    key(&mut h, KeyCode::Char('<'));
+    assert_eq!(h.app.diff_hscroll, hbar.max - 8);
+    // Shift+wheel and a sideways wheel pan too.
+    let (cx, cy) = (vbar.track.x - 10, vbar.track.y + 5);
+    mouse(
+        &mut h,
+        MouseEventKind::ScrollUp,
+        cx,
+        cy,
+        KeyModifiers::SHIFT,
+    );
+    assert_eq!(h.app.diff_hscroll, hbar.max - 16);
+    mouse(
+        &mut h,
+        MouseEventKind::ScrollLeft,
+        cx,
+        cy,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(h.app.diff_hscroll, hbar.max - 24);
+    // Drag the horizontal bar back to its start.
+    h.draw();
+    let t = hbar.track;
+    mouse(
+        &mut h,
+        MouseEventKind::Down(MouseButton::Left),
+        t.x + t.width / 2,
+        t.y,
+        KeyModifiers::NONE,
+    );
+    mouse(
+        &mut h,
+        MouseEventKind::Drag(MouseButton::Left),
+        t.x,
+        t.y,
+        KeyModifiers::NONE,
+    );
+    mouse(
+        &mut h,
+        MouseEventKind::Up(MouseButton::Left),
+        t.x,
+        t.y,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(h.app.diff_hscroll, 0);
+
+    // Vertical bar: press at the bottom, drag to the top.
+    let t = vbar.track;
+    mouse(
+        &mut h,
+        MouseEventKind::Down(MouseButton::Left),
+        t.x,
+        t.bottom() - 1,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(h.app.diff_scroll, vbar.max);
+    mouse(
+        &mut h,
+        MouseEventKind::Drag(MouseButton::Left),
+        t.x,
+        t.y + t.height / 2,
+        KeyModifiers::NONE,
+    );
+    let mid = h.app.diff_scroll;
+    assert!(mid > 0 && mid < vbar.max, "{mid}");
+    mouse(
+        &mut h,
+        MouseEventKind::Drag(MouseButton::Left),
+        t.x,
+        0,
+        KeyModifiers::NONE,
+    );
+    mouse(
+        &mut h,
+        MouseEventKind::Up(MouseButton::Left),
+        t.x,
+        0,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(h.app.diff_scroll, 0);
+    assert!(h.app.drag.is_none());
+
+    // Pane border: drag it right, then nudge with keys.
+    h.draw();
+    let div = h.app.divider.expect("divider");
+    let start = div.left;
+    let (gx, gy) = (div.grip.x, div.grip.y + 3);
+    mouse(
+        &mut h,
+        MouseEventKind::Down(MouseButton::Left),
+        gx,
+        gy,
+        KeyModifiers::NONE,
+    );
+    mouse(
+        &mut h,
+        MouseEventKind::Drag(MouseButton::Left),
+        gx + 20,
+        gy,
+        KeyModifiers::NONE,
+    );
+    mouse(
+        &mut h,
+        MouseEventKind::Up(MouseButton::Left),
+        gx + 20,
+        gy,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(h.app.state.tui_split, Some(start + 20));
+    h.draw();
+    assert_eq!(h.app.divider.unwrap().left, start + 20);
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+    key(&mut h, KeyCode::Char('-'));
+    assert_eq!(h.app.state.tui_split, Some(start + 12));
+    h.draw();
+    // It can't squeeze the diff below its minimum.
+    mouse(
+        &mut h,
+        MouseEventKind::Down(MouseButton::Left),
+        start + 11,
+        gy,
+        KeyModifiers::NONE,
+    );
+    mouse(
+        &mut h,
+        MouseEventKind::Drag(MouseButton::Left),
+        119,
+        gy,
+        KeyModifiers::NONE,
+    );
+    mouse(
+        &mut h,
+        MouseEventKind::Up(MouseButton::Left),
+        119,
+        gy,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(h.app.state.tui_split, Some(120 - crate::app::MIN_RIGHT));
+    // The same width carries over to the other tabs.
+    key(&mut h, KeyCode::Char('4'));
+    h.draw();
+    assert_eq!(h.app.divider.unwrap().left, 120 - crate::app::MIN_RIGHT);
+
+    // Help is taller than 30 rows: it scrolls instead of being cut off.
+    key(&mut h, KeyCode::Char('?'));
+    let s = h.screen();
+    assert!(!s.contains("Ctrl+C"), "{s}");
+    for _ in 0..20 {
+        key(&mut h, KeyCode::Down);
+    }
+    let s = h.screen();
+    assert!(s.contains("Ctrl+C"), "{s}");
+    assert!(matches!(h.app.modal, Some(Modal::Help)));
+    key(&mut h, KeyCode::Char('x'));
+    assert!(h.app.modal.is_none());
 }

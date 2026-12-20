@@ -1,6 +1,7 @@
 //! Git operations and app state shared by the gitrust desktop app and TUI.
 //! Nothing in here depends on a UI toolkit.
 
+pub mod branch_ops;
 pub mod compare;
 pub mod git_ops;
 #[cfg(feature = "github")]

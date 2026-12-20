@@ -9,6 +9,7 @@ use egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::theme;
+use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot,
 };
@@ -67,6 +68,30 @@ struct CloneDialog {
 enum Confirm {
     DiscardFiles(Vec<String>),
     DropStash(usize, String),
+    /// Rebase the current branch onto this one.
+    Rebase {
+        onto: String,
+        current: String,
+        pushed: bool,
+    },
+    DeleteBranch(String),
+    /// Second ask: the branch has commits found nowhere else.
+    ForceDeleteBranch(String, usize),
+}
+
+/// A branch action picked from the branch list's context menu.
+enum BranchAction {
+    Checkout(String, bool),
+    Merge(String),
+    Rebase(String),
+    Rename(String),
+    Delete(String),
+}
+
+#[derive(Default)]
+struct RenameDialog {
+    old: Option<String>,
+    new: String,
 }
 
 struct Toast {
@@ -110,6 +135,7 @@ pub struct GitrustApp {
     hist: HistoryState,
     amend: bool,
     clone: CloneDialog,
+    rename: RenameDialog,
 }
 
 impl GitrustApp {
@@ -155,6 +181,7 @@ impl GitrustApp {
                     .unwrap_or_default(),
                 ..Default::default()
             },
+            rename: RenameDialog::default(),
         };
         // Allow `gitrust <path>` to open/add a repository directly.
         if let Some(arg) = std::env::args().nth(1) {
@@ -471,6 +498,18 @@ impl GitrustApp {
                         Err(e) => self.notify(format!("Clone failed: {e}"), true),
                     }
                 }
+                Event::BranchDeleted(result) => {
+                    self.busy = None;
+                    self.progress = None;
+                    match result {
+                        Ok(DeleteOutcome::Deleted(msg)) => self.notify(msg, false),
+                        Ok(DeleteOutcome::Unmerged { name, commits }) => {
+                            self.confirm = Some(Confirm::ForceDeleteBranch(name, commits));
+                        }
+                        Err(e) => self.notify(e, true),
+                    }
+                    self.refresh();
+                }
                 Event::RepoAdded(result) => match result {
                     Ok(path) => self.add_repo(path),
                     Err(e) => self.notify(format!("Not a git repository: {e}"), true),
@@ -671,9 +710,14 @@ impl GitrustApp {
 
     fn branch_popup(&mut self, ctx: &egui::Context) {
         let Some(snap) = &self.snapshot else { return };
-        let mut checkout: Option<(String, bool)> = None;
+        let mut action: Option<BranchAction> = None;
         let mut create: Option<String> = None;
         let filter = self.branch_filter.to_lowercase();
+        let current = snap.head_branch.clone();
+        let current_label = current
+            .clone()
+            .unwrap_or_else(|| "the current branch".into());
+        let idle = self.busy.is_none() && snap.state_note.is_none();
         let resp = egui::Window::new("branches")
             .title_bar(false)
             .resizable(false)
@@ -681,12 +725,15 @@ impl GitrustApp {
             .fixed_pos(egui::pos2(270.0, 58.0))
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.add(
+                let filter_box = ui.add(
                     egui::TextEdit::singleline(&mut self.branch_filter)
                         .hint_text("Filter branches")
                         .desired_width(f32::INFINITY),
-                )
-                .request_focus();
+                );
+                // Keep focus in the filter unless a context menu is open.
+                if !egui::Popup::is_any_open(ctx) {
+                    filter_box.request_focus();
+                }
                 ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     for remote in [false, true] {
                         let items: Vec<_> = snap
@@ -717,8 +764,53 @@ impl GitrustApp {
                                 r = r.on_hover_text(format!("tracks {up}"));
                             }
                             if r.clicked() && !b.is_head {
-                                checkout = Some((b.name.clone(), b.is_remote));
+                                action = Some(BranchAction::Checkout(b.name.clone(), b.is_remote));
                             }
+                            r.context_menu(|ui| {
+                                let other = !b.is_head && current.is_some();
+                                if ui
+                                    .add_enabled(
+                                        other && idle,
+                                        egui::Button::new(format!("Merge into {current_label}")),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(BranchAction::Merge(b.name.clone()));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        other && idle,
+                                        egui::Button::new(format!(
+                                            "Rebase {current_label} onto this"
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(BranchAction::Rebase(b.name.clone()));
+                                    ui.close();
+                                }
+                                if !b.is_remote {
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(self.busy.is_none(), egui::Button::new("Rename…"))
+                                        .clicked()
+                                    {
+                                        action = Some(BranchAction::Rename(b.name.clone()));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !b.is_head && self.busy.is_none(),
+                                            egui::Button::new("Delete…"),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(BranchAction::Delete(b.name.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                     }
                 });
@@ -740,23 +832,47 @@ impl GitrustApp {
                     }
                 });
                 ui.label(
-                    RichText::new(format!("New branches start from {}", snap.head_desc))
-                        .small()
-                        .color(theme::TEXT_DIM),
+                    RichText::new(format!(
+                        "New branches start from {}. Right-click a branch to merge, rebase, rename or delete it.",
+                        snap.head_desc
+                    ))
+                    .small()
+                    .color(theme::TEXT_DIM),
                 );
             });
 
+        let pushed = snap.head_pushed && snap.upstream.is_some();
         let repo = self.current_repo().map(Path::to_path_buf);
-        if let (Some((name, is_remote)), Some(repo)) = (checkout, repo.clone()) {
+        if let (Some(action), Some(repo)) = (action, repo.clone()) {
             self.popup = Popup::None;
-            self.start_op(
-                Op::Checkout,
-                Job::Checkout {
-                    repo,
-                    name,
-                    is_remote,
-                },
-            );
+            match action {
+                BranchAction::Checkout(name, is_remote) => self.start_op(
+                    Op::Checkout,
+                    Job::Checkout {
+                        repo,
+                        name,
+                        is_remote,
+                    },
+                ),
+                BranchAction::Merge(branch) => {
+                    self.start_op(Op::Merge, Job::Merge { repo, branch })
+                }
+                BranchAction::Rebase(onto) => {
+                    self.confirm = Some(Confirm::Rebase {
+                        onto,
+                        current: current_label,
+                        pushed,
+                    })
+                }
+                BranchAction::Rename(old) => {
+                    self.rename = RenameDialog {
+                        new: old.clone(),
+                        old: Some(old),
+                    }
+                }
+                BranchAction::Delete(name) => self.confirm = Some(Confirm::DeleteBranch(name)),
+            }
+            return;
         }
         if let (Some(name), Some(repo)) = (create, repo) {
             self.popup = Popup::None;
@@ -766,8 +882,47 @@ impl GitrustApp {
         if let Some(r) = resp
             && r.response.clicked_elsewhere()
             && pointer_below_toolbar(ctx)
+            && !egui::Popup::is_any_open(ctx)
         {
             self.popup = Popup::None;
+        }
+    }
+
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(old) = self.rename.old.clone() else {
+            return;
+        };
+        let mut go = false;
+        let mut close = false;
+        egui::Window::new("Rename branch")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!("New name for {old}:"));
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut self.rename.new).desired_width(280.0));
+                r.request_focus();
+                let valid = !self.rename.new.trim().is_empty() && self.rename.new.trim() != old;
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && valid {
+                    go = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(valid, egui::Button::new("Rename")).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go && let Some(repo) = self.current_repo().map(Path::to_path_buf) {
+            let new = self.rename.new.trim().to_string();
+            self.rename = RenameDialog::default();
+            self.start_op(Op::RenameBranch, Job::RenameBranch { repo, old, new });
+        } else if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.rename = RenameDialog::default();
         }
     }
 
@@ -1175,6 +1330,40 @@ impl GitrustApp {
                 ],
                 "Discard stash",
             ),
+            Confirm::Rebase {
+                onto,
+                current,
+                pushed,
+            } => (
+                "Rebase branch?",
+                {
+                    let mut v = vec![format!(
+                        "Replay the commits of {current} on top of {onto}. This rewrites them."
+                    )];
+                    if *pushed {
+                        v.push(format!(
+                            "{current} is already pushed, so you will have to force push afterwards."
+                        ));
+                    }
+                    v
+                },
+                "Rebase",
+            ),
+            Confirm::DeleteBranch(name) => (
+                "Delete branch?",
+                vec![format!(
+                    "Delete the local branch {name}? Its remote branch, if any, is kept."
+                )],
+                "Delete",
+            ),
+            Confirm::ForceDeleteBranch(name, commits) => (
+                "Delete unmerged branch?",
+                vec![format!(
+                    "{name} has {commits} commit{} that are not on the current branch or its upstream. Deleting it loses them.",
+                    if *commits == 1 { "" } else { "s" }
+                )],
+                "Delete anyway",
+            ),
         };
         let mut close = false;
         let mut go = false;
@@ -1217,6 +1406,25 @@ impl GitrustApp {
                 Confirm::DropStash(index, _) => {
                     self.start_op(Op::StashDrop, Job::StashDrop { repo, index })
                 }
+                Confirm::Rebase { onto, .. } => {
+                    self.start_op(Op::Rebase, Job::Rebase { repo, onto })
+                }
+                Confirm::DeleteBranch(name) => self.start_op(
+                    Op::DeleteBranch,
+                    Job::DeleteBranch {
+                        repo,
+                        name,
+                        force: false,
+                    },
+                ),
+                Confirm::ForceDeleteBranch(name, _) => self.start_op(
+                    Op::DeleteBranch,
+                    Job::DeleteBranch {
+                        repo,
+                        name,
+                        force: true,
+                    },
+                ),
             }
         }
         if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -1650,6 +1858,7 @@ impl eframe::App for GitrustApp {
             Popup::None => {}
         }
         self.confirm_dialog(&ctx);
+        self.rename_dialog(&ctx);
         self.clone_dialog(&ctx);
     }
 

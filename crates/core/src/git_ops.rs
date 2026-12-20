@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use crate::partial::PartialFile;
 use git2::{
@@ -78,7 +79,39 @@ pub struct Snapshot {
     pub stashes: Vec<StashInfo>,
     /// A merge / rebase / cherry-pick / revert that stopped half-way.
     pub in_progress: Option<crate::conflicts::ConflictState>,
+    /// Commits on HEAD that the push remote doesn't have yet.
+    pub unpushed: Unpushed,
 }
+
+/// Commits on HEAD that the remote doesn't have yet: not on the upstream
+/// branch, or for a branch with no upstream, on no branch of the push remote
+/// (the upstream's remote, else `origin`, else the first remote). See
+/// `unpushed_commits` for how it stays cheap.
+///
+/// Computed with every snapshot so it follows pushes and fetches without a
+/// history reload. The walk stops after [`MAX_UNPUSHED`] commits.
+#[derive(Clone, Debug, Default)]
+pub struct Unpushed {
+    pub ids: std::collections::HashSet<String>,
+    /// Remote the commits are compared against; `None` when the repo has no
+    /// remote, in which case nothing is marked.
+    pub remote: Option<String>,
+    /// The walk stopped at [`MAX_UNPUSHED`]; older commits may be unpushed too.
+    pub capped: bool,
+    /// Time the walk took, for the perf notes in PRs.
+    pub micros: u128,
+}
+
+impl Unpushed {
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+}
+
+/// Cap on the unpushed walk. Matches the history list length, so a branch
+/// that was never pushed (or a remote that was never fetched) costs at most
+/// one history page.
+pub const MAX_UNPUSHED: usize = 1_000;
 
 #[derive(Clone, Debug)]
 pub struct StashInfo {
@@ -243,6 +276,9 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     };
 
     snap.has_remote = repo.remotes().map(|r| !r.is_empty()).unwrap_or(false);
+    if snap.has_remote {
+        snap.unpushed = unpushed_commits(&repo, snap.upstream.as_deref(), MAX_UNPUSHED);
+    }
 
     let mut stashes = Vec::new();
     let _ = repo.stash_foreach(|index, message, _oid| {
@@ -305,6 +341,115 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     }
 
     Ok(snap)
+}
+
+/// See [`Unpushed`]. `upstream` is the branch's upstream shorthand
+/// (`origin/main`).
+///
+/// libgit2's revwalk gets slow when it has to hide many old tips (it walks
+/// back to the oldest one), so the remote's branches are not all hidden:
+/// - With an upstream, only the upstream is hidden. That is also what Push
+///   sends, so the marks agree with the ↑N count.
+/// - Without one (a new branch), the remote's default branch is hidden
+///   first. If commits remain, remote branches whose tip is newer than the
+///   oldest remaining commit (minus a day for clock skew) are hidden too;
+///   an older tip can't contain them. That covers a branch started from
+///   someone else's pushed branch without walking the whole history.
+fn unpushed_commits(repo: &Repository, upstream: Option<&str>, cap: usize) -> Unpushed {
+    let started = Instant::now();
+    let mut out = Unpushed {
+        remote: pick_remote(repo).ok(),
+        ..Unpushed::default()
+    };
+    let Some(remote) = out.remote.clone() else {
+        return out;
+    };
+    let Ok(head) = repo.head().and_then(|h| h.peel_to_commit()) else {
+        return out; // unborn
+    };
+    let tip = |name: &str| {
+        repo.find_reference(name)
+            .and_then(|r| r.resolve())
+            .ok()
+            .and_then(|r| r.target())
+    };
+    let mut hide = Vec::new();
+    if let Some(up) = upstream {
+        hide.extend(tip(&format!("refs/remotes/{up}")));
+    } else {
+        hide.extend(tip(&format!("refs/remotes/{remote}/HEAD")));
+    }
+    let (mut ids, mut capped, oldest) = walk_hiding(repo, head.id(), &hide, cap);
+    if upstream.is_none() && !ids.is_empty() {
+        let prefix = format!("refs/remotes/{remote}/");
+        let floor = oldest - 86_400;
+        let before = hide.len();
+        if let Ok(refs) = repo.references_glob(&format!("{prefix}*")) {
+            let mut times = TIP_TIMES.lock().unwrap_or_else(|e| e.into_inner());
+            if times.len() > 100_000 {
+                times.clear();
+            }
+            for r in refs.flatten() {
+                let Some(id) = r.target() else { continue }; // symbolic (HEAD)
+                // A commit's time never changes, so this cache is always valid.
+                let t = match times.get(&id) {
+                    Some(t) => *t,
+                    None => {
+                        let Ok(c) = r.peel_to_commit() else { continue };
+                        times.insert(id, c.time().seconds());
+                        c.time().seconds()
+                    }
+                };
+                if t >= floor && !hide.contains(&id) {
+                    hide.push(id);
+                }
+            }
+        }
+        if hide.len() > before {
+            (ids, capped, _) = walk_hiding(repo, head.id(), &hide, cap);
+        }
+    }
+    out.ids = ids.iter().map(|o| o.to_string()).collect();
+    out.capped = capped;
+    out.micros = started.elapsed().as_micros();
+    out
+}
+
+/// Commit time of remote branch tips, so a new branch in a repo with
+/// thousands of remote branches doesn't re-read every tip on each snapshot.
+static TIP_TIMES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<git2::Oid, i64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Commits reachable from `head` but not from `hide`, at most `cap`.
+/// Returns them, whether the cap was hit, and the oldest commit time seen.
+fn walk_hiding(
+    repo: &Repository,
+    head: git2::Oid,
+    hide: &[git2::Oid],
+    cap: usize,
+) -> (Vec<git2::Oid>, bool, i64) {
+    let mut ids = Vec::new();
+    let mut oldest = i64::MAX;
+    let Ok(mut walk) = repo.revwalk() else {
+        return (ids, false, oldest);
+    };
+    if walk.push(head).is_err() {
+        return (ids, false, oldest);
+    }
+    for h in hide {
+        let _ = walk.hide(*h);
+    }
+    for oid in walk {
+        let Ok(oid) = oid else { break };
+        if ids.len() == cap {
+            return (ids, true, oldest);
+        }
+        if let Ok(c) = repo.find_commit(oid) {
+            oldest = oldest.min(c.time().seconds());
+        }
+        ids.push(oid);
+    }
+    (ids, false, oldest)
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,6 +1681,66 @@ mod tests {
         // Dirty change that conflicts with the target branch blocks the switch.
         write(&root, "y.txt", "local\n");
         assert!(checkout_branch(&root, "feature", false).is_err());
+    }
+
+    #[test]
+    fn unpushed_commits_follow_push_and_other_remote_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_dir = tmp.path().join("remote.git");
+        Repository::init_bare(&remote_dir).unwrap();
+        let a = new_repo(&tmp.path().join("a"));
+
+        // No remote: nothing is marked.
+        write(&a, "f.txt", "1\n");
+        commit(&a, &["f.txt".into()], "c1", false).unwrap();
+        let s = snapshot(&a).unwrap();
+        assert!(s.unpushed.remote.is_none() && s.unpushed.ids.is_empty());
+
+        // Remote added but never pushed: every commit is unpushed.
+        Repository::open(&a)
+            .unwrap()
+            .remote("origin", remote_dir.to_str().unwrap())
+            .unwrap();
+        let head = |p: &Path| snapshot(p).unwrap().head_oid.unwrap();
+        let first = head(&a);
+        let s = snapshot(&a).unwrap();
+        assert_eq!(s.unpushed.remote.as_deref(), Some("origin"));
+        assert!(s.unpushed.contains(&first));
+
+        push(&a, &noop).unwrap();
+        assert!(snapshot(&a).unwrap().unpushed.ids.is_empty());
+
+        write(&a, "f.txt", "1\n2\n");
+        commit(&a, &["f.txt".into()], "c2", false).unwrap();
+        let second = head(&a);
+        let s = snapshot(&a).unwrap();
+        assert_eq!(s.unpushed.ids.len(), 1);
+        assert!(s.unpushed.contains(&second) && !s.unpushed.contains(&first));
+        assert!(!s.unpushed.capped);
+
+        // A new branch off it: c2 is still unpushed (on no origin branch).
+        create_branch(&a, "topic", true).unwrap();
+        write(&a, "g.txt", "g\n");
+        commit(&a, &["g.txt".into()], "c3", false).unwrap();
+        let s = snapshot(&a).unwrap();
+        assert_eq!(s.unpushed.ids.len(), 2);
+
+        // Publish topic, then start "mine" from it without an upstream: only
+        // the new commit counts, the ones already on origin/topic don't.
+        push(&a, &noop).unwrap();
+        assert!(snapshot(&a).unwrap().unpushed.ids.is_empty());
+        create_branch(&a, "mine", true).unwrap();
+        write(&a, "h.txt", "h\n");
+        commit(&a, &["h.txt".into()], "c4", false).unwrap();
+        let s = snapshot(&a).unwrap();
+        assert!(s.upstream.is_none());
+        assert_eq!(s.unpushed.ids.len(), 1);
+        assert!(s.unpushed.contains(&head(&a)));
+
+        // The cap bounds the walk.
+        let repo = Repository::open(&a).unwrap();
+        let capped = unpushed_commits(&repo, None, 0);
+        assert!(capped.capped && capped.ids.is_empty());
     }
 
     #[test]

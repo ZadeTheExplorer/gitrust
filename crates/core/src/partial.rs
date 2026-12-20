@@ -100,6 +100,9 @@ struct Partial {
 pub struct Selection {
     excluded_files: HashSet<String>,
     partial: HashMap<String, Partial>,
+    /// Bumped on every change, so views can cache work derived from it
+    /// (see [`crate::filter::FilteredChanges`]).
+    rev: u64,
 }
 
 /// What [`Selection::diff_loaded`] did.
@@ -111,13 +114,24 @@ pub enum Reload {
 }
 
 impl Selection {
+    /// Changes whenever any pick changes.
+    pub fn revision(&self) -> u64 {
+        self.rev
+    }
+
+    fn bump(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
     pub fn clear(&mut self) {
+        self.bump();
         self.excluded_files.clear();
         self.partial.clear();
     }
 
     /// Drops line picks (e.g. after a commit) but keeps unchecked files.
     pub fn clear_partials(&mut self) {
+        self.bump();
         self.partial.clear();
     }
 
@@ -133,6 +147,7 @@ impl Selection {
 
     /// Checkbox click on a file: partial or unchecked → all, all → none.
     pub fn toggle_file(&mut self, path: &str) {
+        self.bump();
         let was_all = self.file(path) == Check::All;
         self.partial.remove(path);
         if was_all {
@@ -144,12 +159,54 @@ impl Selection {
 
     /// Select-all checkbox: any file not fully in → include everything.
     pub fn toggle_all(&mut self, changes: &[FileChange]) {
+        self.bump();
         let everything = self.partial.is_empty() && self.excluded_files.is_empty();
         self.partial.clear();
         if everything {
             self.excluded_files = changes.iter().map(|c| c.path.clone()).collect();
         } else {
             self.excluded_files.clear();
+        }
+    }
+
+    /// Select-all checkbox over a subset (a filtered list): if every file in
+    /// it is fully in, leave them all out; otherwise include them all.
+    /// Files outside the subset keep their picks.
+    pub fn toggle_files<'a>(&mut self, files: impl IntoIterator<Item = &'a FileChange> + Clone) {
+        let everything = files
+            .clone()
+            .into_iter()
+            .all(|c| self.file(&c.path) == Check::All);
+        self.bump();
+        for c in files {
+            self.partial.remove(&c.path);
+            if everything {
+                self.excluded_files.insert(c.path.clone());
+            } else {
+                self.excluded_files.remove(&c.path);
+            }
+        }
+    }
+
+    /// Tri-state of the select-all box over a subset.
+    pub fn files_state<'a>(&self, files: impl IntoIterator<Item = &'a FileChange>) -> Check {
+        let (mut any, mut all_in, mut all_out) = (false, true, true);
+        for c in files {
+            any = true;
+            match self.file(&c.path) {
+                Check::All => all_out = false,
+                Check::None => all_in = false,
+                Check::Partial => {
+                    all_in = false;
+                    all_out = false;
+                }
+            }
+        }
+        match (any, all_in, all_out) {
+            (false, ..) => Check::None,
+            (_, true, _) => Check::All,
+            (_, _, true) => Check::None,
+            _ => Check::Partial,
         }
     }
 
@@ -171,6 +228,7 @@ impl Selection {
         if self.excluded_files.is_empty() && self.partial.is_empty() {
             return;
         }
+        self.bump();
         let paths: HashSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
         self.excluded_files.retain(|p| paths.contains(p.as_str()));
         self.partial.retain(|p, _| paths.contains(p.as_str()));
@@ -195,6 +253,7 @@ impl Selection {
         if diff.fingerprint.as_deref() == Some(p.fingerprint.as_str()) {
             return Reload::Kept;
         }
+        self.bump();
         self.partial.remove(&diff.path);
         self.excluded_files.insert(diff.path.clone());
         Reload::Reset
@@ -268,6 +327,7 @@ impl Selection {
     }
 
     fn set_lines(&mut self, diff: &FileDiff, refs: &[LineRef], on: bool) {
+        self.bump();
         let path = diff.path.as_str();
         let mut excluded: HashSet<LineRef> = match self.file(path) {
             Check::All => HashSet::new(),

@@ -12,6 +12,7 @@ use crate::theme;
 use gitrust_core::accounts::{Account, AccountStatus, Provider, RemoteRepo};
 use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::conflicts::{ConflictKind, ConflictState};
+use gitrust_core::filter::{ChangeFilter, FilteredChanges, KindFilter, PickFilter};
 use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot,
 };
@@ -158,6 +159,8 @@ pub struct GitrustApp {
     /// Files and lines picked for the next commit.
     sel: Selection,
     selected_file: Option<String>,
+    change_filter: ChangeFilter,
+    files_view: FilteredChanges,
     diff: Option<FileDiff>,
     diff_gen: u64,
     diff_loading: bool,
@@ -207,6 +210,8 @@ impl GitrustApp {
             last_refresh: Instant::now(),
             was_focused: true,
             sel: Selection::default(),
+            change_filter: ChangeFilter::default(),
+            files_view: FilteredChanges::default(),
             selected_file: None,
             diff: None,
             diff_gen: 0,
@@ -363,6 +368,8 @@ impl GitrustApp {
         self.selected_file = None;
         self.diff = None;
         self.sel.clear();
+        self.change_filter.clear();
+        self.files_view.invalidate();
         self.summary.clear();
         self.description.clear();
         self.popup = Popup::None;
@@ -414,6 +421,7 @@ impl GitrustApp {
                             }
                             self.snapshot = Some(snap);
                             self.snap_error = None;
+                            self.files_view.invalidate();
                             self.request_diff();
                             if self.tab == Tab::History && self.history_stale() {
                                 self.load_history();
@@ -1189,6 +1197,16 @@ impl GitrustApp {
 
         // Header with select-all.
         let snap = self.snapshot.as_ref().unwrap();
+        self.files_view
+            .rows(&snap.changes, &self.sel, &self.change_filter);
+        let filtered = self.change_filter.is_active();
+        let shown = self.files_view.cached().len();
+        let all_state = if filtered {
+            let rows = self.files_view.cached();
+            self.sel.files_state(rows.iter().map(|&i| &snap.changes[i]))
+        } else {
+            all_state
+        };
         let mut stash_clicked = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -1203,17 +1221,30 @@ impl GitrustApp {
                 all_state,
             );
             if resp
-                .on_hover_text("Include or leave out every file")
+                .on_hover_text(if filtered {
+                    "Include or leave out every file the filter shows"
+                } else {
+                    "Include or leave out every file"
+                })
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                self.sel.toggle_all(&snap.changes);
+                if filtered {
+                    let rows = self.files_view.cached();
+                    self.sel
+                        .toggle_files(rows.iter().map(|&i| &snap.changes[i]));
+                } else {
+                    self.sel.toggle_all(&snap.changes);
+                }
             }
-            let summary = if included == total {
+            let mut summary = if included == total {
                 plural(total, "changed file")
             } else {
                 format!("{included} of {}", plural(total, "changed file"))
             };
+            if filtered {
+                summary.push_str(&format!(" · {shown} shown"));
+            }
             ui.label(RichText::new(summary).font(theme::semibold(theme::SIZE_BODY)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if total > 0
@@ -1229,12 +1260,19 @@ impl GitrustApp {
                 }
             });
         });
+        if total > 0 || filtered {
+            self.change_filter_bar(ui);
+        }
         ui.separator();
         if stash_clicked && let Some(repo) = self.current_repo().map(Path::to_path_buf) {
             self.start_op(Op::Stash, Job::Stash { repo });
             return;
         }
         let snap = self.snapshot.as_ref().unwrap();
+        // The bar may have changed the filter (or the header the picks).
+        self.files_view
+            .rows(&snap.changes, &self.sel, &self.change_filter);
+        let rows = self.files_view.cached();
 
         if total == 0 {
             ui.add_space(20.0);
@@ -1248,6 +1286,18 @@ impl GitrustApp {
             });
             return;
         }
+        if rows.is_empty() {
+            ui.add_space(20.0);
+            let mut clear = false;
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No changes match the filter").color(theme::TEXT_DIM));
+                clear = ui.button("Clear filter").clicked();
+            });
+            if clear {
+                self.change_filter.clear();
+            }
+            return;
+        }
 
         // Virtualised list: only visible rows are laid out, so 100k files is fine.
         let row_h = 24.0;
@@ -1258,8 +1308,8 @@ impl GitrustApp {
         ui.spacing_mut().item_spacing.y = 0.0;
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, total, |ui, range| {
-                for change in &snap.changes[range] {
+            .show_rows(ui, row_h, rows.len(), |ui, range| {
+                for change in rows[range].iter().map(|&i| &snap.changes[i]) {
                     let selected = self.selected_file.as_deref() == Some(change.path.as_str());
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
@@ -1308,6 +1358,90 @@ impl GitrustApp {
         }
         if let Some(c) = copy {
             ui.ctx().copy_text(c);
+        }
+    }
+
+    /// Chips under the Changes header: kinds (with counts), then how the
+    /// file stands in the commit. Same model as the TUI (core::filter).
+    fn change_filter_bar(&mut self, ui: &mut Ui) {
+        let before = self.change_filter;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            ui.add_space(8.0); // line up with the header text
+            for k in KindFilter::ALL {
+                let n = self.files_view.count(k);
+                let on = self.change_filter.kind_on(k);
+                if n == 0 && !on {
+                    continue;
+                }
+                let color = if on { theme::BG } else { kind_color(k.kind()) };
+                let text = RichText::new(format!("{} {n}", k.kind().letter()))
+                    .small()
+                    .strong()
+                    .color(color);
+                let mut btn = egui::Button::new(text).small();
+                if on {
+                    btn = btn.fill(kind_color(k.kind()));
+                }
+                if ui
+                    .add(btn)
+                    .on_hover_text(format!("Show only {} files", k.label().to_lowercase()))
+                    .clicked()
+                {
+                    self.change_filter.toggle_kind(k);
+                }
+            }
+            ui.separator();
+            for (p, label, tip) in [
+                (
+                    PickFilter::Included,
+                    "In",
+                    "Files fully or partly in the next commit",
+                ),
+                (
+                    PickFilter::Partly,
+                    "Partly",
+                    "Files with only some lines picked",
+                ),
+                (
+                    PickFilter::Excluded,
+                    "Out",
+                    "Files left out of the next commit",
+                ),
+            ] {
+                let on = self.change_filter.picks == p;
+                let text = RichText::new(label).small();
+                if ui
+                    .add(egui::Button::selectable(on, text))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.change_filter.picks = if on { PickFilter::Any } else { p };
+                }
+            }
+            if self.change_filter.is_active()
+                && ui
+                    .add(
+                        egui::Button::new(RichText::new("× Clear").small().color(theme::TEXT_DIM))
+                            .frame(false),
+                    )
+                    .clicked()
+            {
+                self.change_filter.clear();
+            }
+        });
+        // Keep a visible file selected after the filter changes.
+        if self.change_filter != before
+            && let Some(snap) = &self.snapshot
+        {
+            let rows = self
+                .files_view
+                .rows(&snap.changes, &self.sel, &self.change_filter);
+            let visible = |p: &str| rows.iter().any(|&i| snap.changes[i].path == p);
+            if !self.selected_file.as_deref().is_some_and(visible) {
+                self.selected_file = rows.first().map(|&i| snap.changes[i].path.clone());
+                self.request_diff();
+            }
         }
     }
 
@@ -1762,6 +1896,31 @@ impl GitrustApp {
                 {
                     self.open_rewrite();
                 }
+                if let Some(u) = self.snapshot.as_ref().map(|s| &s.unpushed)
+                    && !u.ids.is_empty()
+                {
+                    let plus = if u.capped { "+" } else { "" };
+                    // With an upstream the marks mean "not on that branch".
+                    let target = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.upstream.clone())
+                        .or_else(|| u.remote.clone())
+                        .unwrap_or_else(|| "the remote".into());
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "↑ {}{plus} not on {target} yet",
+                                plural(u.ids.len(), "commit")
+                            ))
+                            .small()
+                            .color(theme::ACCENT),
+                        )
+                        .on_hover_text("Marked \"Not pushed\" below. Push sends them.");
+                    });
+                }
             });
         if self.hist.commits.is_empty() {
             ui.add_space(20.0);
@@ -1776,14 +1935,7 @@ impl GitrustApp {
         }
         let snap = self.snapshot.as_ref();
         let head_unpushed = snap.is_some_and(|s| !s.head_pushed && s.state_note.is_none());
-        // With an upstream, the newest `ahead` commits are the unpushed ones.
-        let unpushed = snap.map_or(0, |s| {
-            if s.upstream.is_some() {
-                s.ahead
-            } else {
-                usize::from(!s.head_pushed)
-            }
-        });
+        let unpushed = snap.map(|s| &s.unpushed);
         let row_h = 46.0;
         let mut clicked = None;
         let mut copy = None;
@@ -1831,8 +1983,8 @@ impl GitrustApp {
                         FontId::proportional(theme::SIZE_META),
                         theme::TEXT_DIM,
                     );
-                    // Amber = local work that hasn't been pushed yet.
-                    if idx < unpushed {
+                    // Violet = local work that hasn't been pushed yet.
+                    if unpushed.is_some_and(|u| u.contains(&c.id)) {
                         painter.text(
                             egui::pos2(m.right() + 10.0, m.center().y),
                             Align2::LEFT_CENTER,

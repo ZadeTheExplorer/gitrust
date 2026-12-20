@@ -763,6 +763,25 @@ fn dump_screens() {
     )
     .unwrap();
     fs::write(root.join("notes.md"), "# notes\n").unwrap();
+    // Publish only the first commit, so History marks "Add login flow".
+    let remote_dir = tmp.path().join("remote.git");
+    git2::Repository::init_bare(&remote_dir).unwrap();
+    {
+        let r = git2::Repository::open(&root).unwrap();
+        let mut remote = r.remote("origin", remote_dir.to_str().unwrap()).unwrap();
+        let base = r.revparse_single("HEAD~1").unwrap().id();
+        r.reference("refs/heads/main-pushed", base, true, "")
+            .unwrap();
+        remote
+            .push(&["refs/heads/main-pushed:refs/heads/main"], None)
+            .unwrap();
+        r.find_reference("refs/heads/main-pushed")
+            .unwrap()
+            .delete()
+            .unwrap();
+        r.reference("refs/remotes/origin/main", base, true, "")
+            .unwrap();
+    }
     let mut state = AppState::default();
     state.touch_repo(&root);
     let mut h = Harness::new(state);
@@ -794,6 +813,9 @@ fn dump_screens() {
     );
     h.click(|a| matches!(a, Action::ToggleLine(_)));
     shot(&mut h, "changes-picked");
+    h.click(|a| *a == Action::ToggleKindFilter(gitrust_core::filter::KindFilter::Modified));
+    shot(&mut h, "changes-filtered");
+    h.app.do_action(Action::ClearChangeFilter);
     h.click(|a| *a == Action::SetTab(Tab::Compare));
     h.wait("cmp", |a| a.cmp_diff.is_some());
     let i = match &h.app.comparison {
@@ -825,6 +847,11 @@ fn dump_screens() {
     h.click(|a| *a == Action::GoRepos);
     shot(&mut h, "repos");
 
+    // The rewrite shots edit commits that are on no remote.
+    git2::Repository::open(&root)
+        .unwrap()
+        .remote_delete("origin")
+        .unwrap();
     h.app.open_repo(root.clone());
     h.wait("snap", |a| a.snapshot.is_some());
     h.click(|a| *a == Action::SetTab(Tab::History));
@@ -1058,4 +1085,70 @@ fn pick_lines_and_hunks_then_commit() {
         a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 1)
     });
     assert_eq!(h.app.sel.file("a.txt"), Check::All);
+}
+
+#[test]
+fn filter_changes_and_mark_unpushed_commits() {
+    use gitrust_core::filter::{KindFilter, PickFilter};
+    let tmp = tempfile::tempdir().unwrap();
+    let remote_dir = tmp.path().join("remote.git");
+    git2::Repository::init_bare(&remote_dir).unwrap();
+    let root = repo(&tmp.path().join("r"));
+    fs::write(root.join("gone.txt"), "x\n").unwrap();
+    commit(&root, &["gone.txt".into()], "add gone", false).unwrap();
+    git2::Repository::open(&root)
+        .unwrap()
+        .remote("origin", remote_dir.to_str().unwrap())
+        .unwrap();
+    git_ops::push(&root, &|_| {}).unwrap();
+    fs::write(root.join("a.txt"), "1\n2\n3\n4\n").unwrap();
+    commit(&root, &["a.txt".into()], "local only", false).unwrap();
+
+    // Work tree: one modified, one added, one deleted.
+    fs::write(root.join("a.txt"), "changed\n").unwrap();
+    fs::write(root.join("new.txt"), "n\n").unwrap();
+    fs::remove_file(root.join("gone.txt")).unwrap();
+
+    let mut state = AppState::default();
+    state.touch_repo(&root);
+    let mut h = Harness::new(state);
+    h.app.open_repo(root.clone());
+    h.wait("snap", |a| a.snapshot.is_some());
+    assert_eq!(h.app.file_rows().len(), 3);
+
+    // Click the "D" chip: only the deleted file shows.
+    h.click(|a| *a == Action::ToggleKindFilter(KindFilter::Deleted));
+    assert_eq!(h.app.file_rows().len(), 1);
+    assert_eq!(h.app.selected_file().unwrap().path, "gone.txt");
+    let screen = h.screen();
+    assert!(screen.contains("1 shown"), "{screen}");
+
+    // Select-all only touches the filtered file.
+    h.click(|a| *a == Action::ToggleAll);
+    assert_eq!(h.app.sel.file("gone.txt"), Check::None);
+    assert_eq!(h.app.sel.file("a.txt"), Check::All);
+
+    // Keyboard: / then a adds "Added"; o shows only left-out files.
+    h.typ("/a");
+    assert_eq!(h.app.file_rows().len(), 2);
+    h.typ("o");
+    assert_eq!(h.app.change_filter.picks, PickFilter::Excluded);
+    assert_eq!(h.app.file_rows().len(), 1, "only gone.txt is left out");
+    h.typ("0");
+    assert!(!h.app.change_filter.is_active());
+    assert_eq!(h.app.file_rows().len(), 3);
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // History: the local commit is marked, the pushed ones are not.
+    h.app.do_action(Action::SetTab(Tab::History));
+    h.wait(
+        "history",
+        |a| matches!(&a.history, Some(Ok(v)) if v.len() == 3),
+    );
+    let screen = h.screen();
+    assert!(screen.contains("↑1 unpushed"), "{screen}");
+    let marked: Vec<&str> = screen.lines().filter(|l| l.contains("↑ ")).collect();
+    assert!(marked.iter().any(|l| l.contains("local only")), "{screen}");
+    assert!(!marked.iter().any(|l| l.contains("add gone")), "{screen}");
 }

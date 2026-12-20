@@ -23,6 +23,22 @@ use gitrust_core::worker::{Event, Job, Op, Worker};
 
 const STORAGE_KEY: &str = "gitrust-state";
 const AUTO_REFRESH: Duration = Duration::from_secs(10);
+/// Loading indicators wait this long before they show. Most loads finish
+/// sooner, and a spinner or "Loading…" that shows for one or two frames
+/// reads as the window flashing (worst at launch and on every auto refresh).
+const LOADING_DELAY: Duration = Duration::from_millis(300);
+
+/// Whether a load that began at `started` has run long enough to show an
+/// indicator. If not, asks for a repaint for when it will have.
+fn loading_shown(ctx: &egui::Context, started: Instant) -> bool {
+    let elapsed = started.elapsed();
+    if elapsed >= LOADING_DELAY {
+        true
+    } else {
+        ctx.request_repaint_after(LOADING_DELAY - elapsed);
+        false
+    }
+}
 
 #[derive(Serialize, Deserialize, Default)]
 struct Persisted {
@@ -60,7 +76,8 @@ struct HistoryState {
     selected_file: Option<String>,
     diff: Option<FileDiff>,
     diff_gen: u64,
-    diff_loading: bool,
+    /// When the diff in flight was requested.
+    diff_loading: Option<Instant>,
 }
 
 mod accounts;
@@ -154,13 +171,21 @@ pub struct GitrustApp {
     snap_error: Option<String>,
     last_refresh: Instant,
     was_focused: bool,
+    /// A repository passed on the command line is still being opened, so
+    /// show the loading shell rather than flashing the welcome screen.
+    opening_arg: bool,
+    /// The repository view is about to be laid out for the first time.
+    /// Its bottom-pinned commit box has no size yet, so that pass is
+    /// redone before painting instead of showing a half-placed frame.
+    first_layout: bool,
 
     /// Files and lines picked for the next commit.
     sel: Selection,
     selected_file: Option<String>,
     diff: Option<FileDiff>,
     diff_gen: u64,
-    diff_loading: bool,
+    /// When the diff in flight was requested.
+    diff_loading: Option<Instant>,
 
     summary: String,
     description: String,
@@ -206,11 +231,13 @@ impl GitrustApp {
             snap_error: None,
             last_refresh: Instant::now(),
             was_focused: true,
+            opening_arg: false,
+            first_layout: false,
             sel: Selection::default(),
             selected_file: None,
             diff: None,
             diff_gen: 0,
-            diff_loading: false,
+            diff_loading: None,
             summary: String::new(),
             description: String::new(),
             busy: None,
@@ -236,13 +263,17 @@ impl GitrustApp {
             rename: RenameDialog::default(),
         };
         // Allow `gitrust <path>` to open/add a repository directly.
+        // Skip loading the last repository then: it would show for a moment
+        // before the requested one replaces it.
         if let Some(arg) = std::env::args().nth(1) {
+            app.opening_arg = true;
             app.worker.run(Job::AddRepo {
                 path: PathBuf::from(arg),
                 init: false,
             });
+        } else {
+            app.refresh();
         }
-        app.refresh();
         app
     }
 
@@ -282,7 +313,7 @@ impl GitrustApp {
             return;
         };
         self.diff_gen += 1;
-        self.diff_loading = true;
+        self.diff_loading = Some(Instant::now());
         self.worker.run(Job::Diff {
             generation: self.diff_gen,
             repo,
@@ -347,7 +378,7 @@ impl GitrustApp {
         };
         self.hist.selected_file = Some(file.clone());
         self.hist.diff_gen += 1;
-        self.hist.diff_loading = true;
+        self.hist.diff_loading = Some(Instant::now());
         self.worker.run(Job::CommitDiff {
             generation: self.hist.diff_gen,
             repo,
@@ -412,6 +443,7 @@ impl GitrustApp {
                             if self.selected_file.is_none() {
                                 self.selected_file = snap.changes.first().map(|c| c.path.clone());
                             }
+                            self.first_layout |= self.snapshot.is_none();
                             self.snapshot = Some(snap);
                             self.snap_error = None;
                             self.request_diff();
@@ -426,7 +458,7 @@ impl GitrustApp {
                     if generation != self.diff_gen {
                         continue;
                     }
-                    self.diff_loading = false;
+                    self.diff_loading = None;
                     match result {
                         Ok(d) => {
                             if self.sel.diff_loaded(&d) == Reload::Reset {
@@ -513,7 +545,7 @@ impl GitrustApp {
                     if generation != self.hist.diff_gen {
                         continue;
                     }
-                    self.hist.diff_loading = false;
+                    self.hist.diff_loading = None;
                     match result {
                         Ok(d) => self.hist.diff = Some(d),
                         Err(e) => {
@@ -581,10 +613,16 @@ impl GitrustApp {
                     }
                     self.refresh();
                 }
-                Event::RepoAdded(result) => match result {
-                    Ok(path) => self.add_repo(path),
-                    Err(e) => self.notify(format!("Not a git repository: {e}"), true),
-                },
+                Event::RepoAdded(result) => {
+                    if std::mem::take(&mut self.opening_arg) && result.is_err() {
+                        // Fall back to the last repository after all.
+                        self.refresh();
+                    }
+                    match result {
+                        Ok(path) => self.add_repo(path),
+                        Err(e) => self.notify(format!("Not a git repository: {e}"), true),
+                    }
+                }
                 Event::Accounts(list) => self.on_accounts(list),
                 Event::SignedIn(result) => self.on_signed_in(result),
                 Event::SignedOut(result) => self.on_signed_out(result),
@@ -1224,7 +1262,7 @@ impl GitrustApp {
                 {
                     stash_clicked = true;
                 }
-                if self.snap_inflight {
+                if self.snap_inflight && loading_shown(ui.ctx(), self.last_refresh) {
                     ui.spinner();
                 }
             });
@@ -2304,42 +2342,38 @@ impl eframe::App for GitrustApp {
             )
             .show(ui, |ui| self.status_bar(ui));
 
-        if self.current_repo().is_none() {
+        if self.current_repo().is_none() && !self.opening_arg {
             egui::CentralPanel::default().show(ui, |ui| self.welcome(ui));
         } else if self.snapshot.is_none() {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.centered_and_justified(|ui| {
-                    if let Some(e) = &self.snap_error {
-                        ui.label(
-                            RichText::new(format!("Could not open repository: {e}"))
-                                .color(theme::REMOVED),
-                        );
-                    } else {
-                        ui.spinner();
-                    }
-                });
-            });
-        } else {
-            Panel::left("changes")
-                .resizable(true)
-                .default_size(340.0)
-                .size_range(220.0..=700.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::PANEL)
-                        .inner_margin(egui::Margin::symmetric(6, 0)),
-                )
+            // Loading shell: the same sidebar and colors as the loaded view,
+            // so the first snapshot fills it in instead of repainting the
+            // whole window in another layout.
+            sidebar().show(ui, |_| {});
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG).inner_margin(8.0))
                 .show(ui, |ui| {
-                    if let Some(state) = self.snapshot.as_ref().and_then(|s| s.in_progress.clone())
-                    {
-                        self.conflict_panel(ui, &state);
-                    }
-                    self.tab_bar(ui);
-                    match self.tab {
-                        Tab::Changes => self.changes_panel(ui),
-                        Tab::History => self.history_panel(ui),
-                    }
+                    ui.centered_and_justified(|ui| {
+                        if let Some(e) = &self.snap_error {
+                            ui.label(
+                                RichText::new(format!("Could not open repository: {e}"))
+                                    .color(theme::REMOVED),
+                            );
+                        } else if loading_shown(ui.ctx(), self.last_refresh) {
+                            ui.spinner();
+                        }
+                    });
                 });
+        } else {
+            sidebar().show(ui, |ui| {
+                if let Some(state) = self.snapshot.as_ref().and_then(|s| s.in_progress.clone()) {
+                    self.conflict_panel(ui, &state);
+                }
+                self.tab_bar(ui);
+                match self.tab {
+                    Tab::Changes => self.changes_panel(ui),
+                    Tab::History => self.history_panel(ui),
+                }
+            });
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::BG).inner_margin(8.0))
                 .show(ui, |ui| match self.tab {
@@ -2358,11 +2392,35 @@ impl eframe::App for GitrustApp {
         self.clone_dialog(&ctx);
         self.accounts_window(&ctx);
         self.rewrite_window(&ctx);
+
+        if std::mem::take(&mut self.first_layout) {
+            ctx.request_discard("first layout of the repository view");
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, STORAGE_KEY, &self.persisted);
     }
+
+    /// eframe's default is a translucent near-black, which shows through
+    /// wherever a frame has not covered the window yet (first frame, resize).
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BG.to_normalized_gamma_f32()
+    }
+}
+
+/// The left sidebar (Changes / History). The loading shell uses it too, so
+/// its width and fill don't jump when the first snapshot arrives.
+fn sidebar() -> Panel {
+    Panel::left("changes")
+        .resizable(true)
+        .default_size(340.0)
+        .size_range(220.0..=700.0)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::PANEL)
+                .inner_margin(egui::Margin::symmetric(6, 0)),
+        )
 }
 
 // ------------------------------------------------------------------ helpers
@@ -2622,13 +2680,20 @@ fn draw_diff(
     ui: &mut Ui,
     id: &str,
     diff: Option<&FileDiff>,
-    loading: bool,
+    loading: Option<Instant>,
     empty: &str,
     pick: Option<&Selection>,
 ) -> Option<Pick> {
+    let loading_shown = loading.is_some_and(|t| loading_shown(ui.ctx(), t));
     let Some(diff) = diff else {
+        // While a diff loads, keep the pane blank until LOADING_DELAY
+        // passes rather than flashing "Loading diff…" for a frame.
+        let msg = match loading {
+            Some(_) if loading_shown => "Loading diff…",
+            Some(_) => "",
+            None => empty,
+        };
         ui.centered_and_justified(|ui| {
-            let msg = if loading { "Loading diff…" } else { empty };
             ui.label(RichText::new(msg).color(theme::TEXT_DIM));
         });
         return None;
@@ -2649,7 +2714,7 @@ fn draw_diff(
             ui.add_space(6.0);
             ui.label(RichText::new(format!("−{removed}")).monospace().color(theme::REMOVED));
         }
-        if loading {
+        if loading_shown {
             ui.add_space(8.0);
             ui.spinner();
         }

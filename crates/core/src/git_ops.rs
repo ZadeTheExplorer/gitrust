@@ -707,6 +707,8 @@ pub(crate) fn callbacks<'a>(
     progress: Progress<'a>,
 ) -> RemoteCallbacks<'a> {
     let mut attempts = 0u32;
+    let mut tried_helper = false;
+    let mut tried_token = false;
     let mut cb = RemoteCallbacks::new();
     cb.credentials(move |url, username, allowed| {
         attempts += 1;
@@ -732,11 +734,24 @@ pub(crate) fn callbacks<'a>(
                 }
             }
         }
-        if allowed.contains(CredentialType::USER_PASS_PLAINTEXT)
-            && let Some(cfg) = &config
-            && let Ok(c) = git2::Cred::credential_helper(cfg, url, username)
-        {
-            return Ok(c);
+        if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) {
+            // The user's own credential helper first. If it has nothing, or
+            // libgit2 comes back because its answer was rejected, fall back
+            // to the token of a gitrust account for this host.
+            if !tried_helper {
+                tried_helper = true;
+                if let Some(cfg) = &config
+                    && let Ok(c) = git2::Cred::credential_helper(cfg, url, username)
+                {
+                    return Ok(c);
+                }
+            }
+            if !tried_token {
+                tried_token = true;
+                if let Some((user, token)) = crate::accounts::https_credentials(url, username) {
+                    return git2::Cred::userpass_plaintext(&user, &token);
+                }
+            }
         }
         if allowed.contains(CredentialType::DEFAULT) {
             return git2::Cred::default();
@@ -1216,7 +1231,6 @@ pub fn normalize_clone_url(input: &str) -> String {
     }
 }
 
-#[allow(clippy::redundant_closure_call)]
 pub fn clone(url: &str, dest: &Path, progress: Progress) -> Result<PathBuf> {
     let url = url.trim();
     if url.is_empty() {
@@ -1235,44 +1249,12 @@ pub fn clone(url: &str, dest: &Path, progress: Progress) -> Result<PathBuf> {
     }
     progress(format!("Cloning {url}…"));
 
-    // Credential/progress callbacks need a repo for config lookup; use the
-    // global config through a throwaway handle where possible.
-    let native = (|| -> std::result::Result<Repository, git2::Error> {
-        let cfg = git2::Config::open_default().ok();
-        let mut cb = RemoteCallbacks::new();
-        let mut attempts = 0u32;
-        cb.credentials(move |u, username, allowed| {
-            attempts += 1;
-            if attempts > 4 {
-                return Err(git2::Error::from_str("authentication failed"));
-            }
-            if allowed.contains(CredentialType::SSH_KEY) {
-                return git2::Cred::ssh_key_from_agent(username.unwrap_or("git"));
-            }
-            if allowed.contains(CredentialType::USER_PASS_PLAINTEXT)
-                && let Some(c) = &cfg
-            {
-                return git2::Cred::credential_helper(c, u, username);
-            }
-            git2::Cred::default()
-        });
-        cb.transfer_progress(|p| {
-            if p.total_objects() > 0 {
-                progress(format!(
-                    "Receiving objects {}/{} ({} KiB)",
-                    p.received_objects(),
-                    p.total_objects(),
-                    p.received_bytes() / 1024
-                ));
-            }
-            true
-        });
-        let mut fo = FetchOptions::new();
-        fo.remote_callbacks(cb);
-        git2::build::RepoBuilder::new()
-            .fetch_options(fo)
-            .clone(url, dest)
-    })();
+    // No repository yet, so credentials come from the global git config.
+    let mut fo = FetchOptions::new();
+    fo.remote_callbacks(callbacks(git2::Config::open_default().ok(), progress));
+    let native = git2::build::RepoBuilder::new()
+        .fetch_options(fo)
+        .clone(url, dest);
 
     match native {
         Ok(repo) => repo

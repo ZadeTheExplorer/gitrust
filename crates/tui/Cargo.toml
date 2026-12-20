@@ -9,7 +9,7 @@ name = "gitrust-tui"
 path = "src/main.rs"
 
 [dependencies]
-gitrust-core = { workspace = true, features = ["github"] }
+gitrust-core.workspace = true
 ratatui = "0.30"
 
 [dev-dependencies]

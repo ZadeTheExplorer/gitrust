@@ -2,8 +2,8 @@
 //! stored as JSON in the user's config folder.
 //!
 //! Secrets never go here: git authentication is left to ssh-agent and the
-//! git credential helper, and the GitHub API token lives in the OS keychain
-//! (see `github`).
+//! git credential helper, and API tokens live in the OS keychain
+//! (see `accounts`).
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

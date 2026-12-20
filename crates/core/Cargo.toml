@@ -11,11 +11,8 @@ serde.workspace = true
 
 dirs = "6"
 serde_json = "1"
-keyring = { version = "4", optional = true }
-ureq = { version = "3", features = ["json"], optional = true }
-
-[features]
-github = ["dep:keyring", "dep:ureq"]
+keyring = "4"
+ureq = { version = "3", features = ["json", "platform-verifier"] }
 
 [dev-dependencies]
 tempfile.workspace = true

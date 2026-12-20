@@ -21,6 +21,7 @@ GPU-rendered UI and all git work done off the UI thread.
 
 - **Repositories**: add existing repos (folder picker, pasted path, or `gitrust <path>`), create new ones, switch between them. The list is remembered.
 - **Changes**: every changed file with a checkbox. Checked files go into the commit, unchecked ones stay local. Right-click a file to discard its changes or copy its path.
+- **Line and hunk picking**: click a line or a hunk header in the diff to leave it out of (or put it back into) the commit. A partly included file shows a `–` in its checkbox. Picking is instant: nothing is written until you commit, and then only the partly picked files are re-diffed. If a file changes on disk after you picked lines, its picks are cleared and it is unchecked, so you never commit lines you didn't see.
 - **Diff view**: HEAD → working tree, with line numbers. Long diffs scroll smoothly because only visible rows are drawn.
 - **Commit**: summary + description, `Ctrl/⌘ + Enter` to commit. **Amend** the last commit (message and/or files) and **Undo** it (changes go back to your working tree, message back in the commit box). Both are disabled once the commit is pushed.
 - **History**: commit list for the current branch (paged 500 at a time), with each commit's files and diffs. Right-click to copy a SHA.
@@ -83,7 +84,7 @@ gitrust-tui --repos    # start in the repository browser
 
 - **Open from any folder.** Inside a repo (or any subfolder) it opens that repo. Elsewhere it asks: open your last repo, go to the repo browser, or `git init` here. Tick "Remember my choice" to skip the question next time (change it in Settings).
 - **Repo browser**: your repos, most recently opened first, with a filter. Add an existing repo, **import a whole folder** (finds every repo up to 4 levels deep), **clone by URL** (GitHub, GitLab, anything), or **clone from GitHub** from a filterable list of your repos (HTTPS or SSH).
-- **Changes**: tick which files go into the commit, see the diff, write a summary, commit.
+- **Changes**: tick which files go into the commit, see the diff, write a summary, commit. To commit only some lines, press `→` (or click a line) to move into the diff, then `space` toggles the line under the cursor, `a` the whole hunk, `[` `]` jump between hunks. Clicking a `[x]` box in the diff does the same.
 - **Branches**: check out (double-click), create, or "Compare with current".
 - **Compare**: pick any base and compare ref (branch, remote branch, tag, sha), swap them, and see commits ahead/behind, files changed with `+/−` line counts and a size bar, and the diff of each file. Uses the merge base like a pull request does, so changes that only landed on the base don't show up as removals.
 - **History**: the last 1,000 commits on HEAD.

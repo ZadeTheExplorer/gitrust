@@ -123,6 +123,9 @@ pub struct FileDiff {
     pub truncated: bool,
     /// Longest line in chars, so the view can size horizontal scrolling.
     pub max_line_len: usize,
+    /// Widest line in columns when a tab counts as [`TAB_WIDTH`]. Views
+    /// that draw tabs as spaces size horizontal scrolling with this.
+    pub max_line_cols: usize,
     /// Set for work-tree diffs whose lines can be picked for a commit
     /// (see [`crate::partial`]); `None` for history/compare diffs.
     pub fingerprint: Option<String>,
@@ -141,6 +144,16 @@ impl FileDiff {
 
 /// Hard cap on diff lines kept in memory; beyond this the diff is truncated.
 pub const MAX_DIFF_LINES: usize = 50_000;
+
+/// Columns a tab takes in [`FileDiff::max_line_cols`] (egui's default).
+pub const TAB_WIDTH: usize = 4;
+
+/// Width of `s` in columns, with each tab as [`TAB_WIDTH`].
+pub fn line_cols(s: &str) -> usize {
+    s.chars()
+        .map(|c| if c == '\t' { TAB_WIDTH } else { 1 })
+        .sum()
+}
 
 // ---------------------------------------------------------------------------
 // Repository discovery / snapshot
@@ -407,6 +420,12 @@ pub(crate) fn render_diff(diff: &git2::Diff, file: &str) -> Result<FileDiff> {
         .lines
         .iter()
         .map(|l| l.text.chars().count())
+        .max()
+        .unwrap_or(0);
+    out.max_line_cols = out
+        .lines
+        .iter()
+        .map(|l| line_cols(&l.text))
         .max()
         .unwrap_or(0);
 
@@ -1346,6 +1365,13 @@ mod tests {
     use std::fs;
 
     fn noop(_: String) {}
+
+    #[test]
+    fn line_cols_counts_tabs_as_four() {
+        assert_eq!(line_cols("abc"), 3);
+        assert_eq!(line_cols("\tx"), 5);
+        assert_eq!(line_cols("\t\t"), 8);
+    }
 
     fn new_repo(dir: &Path) -> PathBuf {
         let root = init(dir).unwrap();

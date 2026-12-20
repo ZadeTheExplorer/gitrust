@@ -4,7 +4,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gitrust_core::accounts::Provider;
+use gitrust_core::accounts::{AccountStatus, Provider};
 use gitrust_core::compare::Comparison;
 use gitrust_core::conflicts::{ConflictKind, ConflictState};
 use gitrust_core::git_ops::CommitInfo;
@@ -2438,17 +2438,32 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
 
             let r = row(inner, 6);
             label(f, r, "Accounts");
+            // One account per provider: signing in again switches it.
+            let has = |p| {
+                accounts
+                    .iter()
+                    .flatten()
+                    .any(|s: &AccountStatus| s.account.provider == p)
+            };
             cx.buttons(
                 f,
                 after(r),
                 &[
                     (
-                        "Sign in to GitHub…",
+                        if has(Provider::GitHub) {
+                            "Switch GitHub account…"
+                        } else {
+                            "Sign in to GitHub…"
+                        },
                         Action::SignIn(Provider::GitHub),
                         Btn::Normal,
                     ),
                     (
-                        "Sign in to GitLab…",
+                        if has(Provider::GitLab) {
+                            "Switch GitLab account…"
+                        } else {
+                            "Sign in to GitLab…"
+                        },
                         Action::SignIn(Provider::GitLab),
                         Btn::Normal,
                     ),

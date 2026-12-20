@@ -1263,6 +1263,12 @@ impl App {
             Some(e) => format!("{e}\n\n"),
             None => String::new(),
         };
+        if let Some(old) =
+            accounts::signed_in(p).filter(|a| a.host != flow.host || p == Provider::GitHub)
+        {
+            hint.push_str(&accounts::replace_note(&old));
+            hint.push_str("\n\n");
+        }
         hint.push_str(&format!(
             "Create a personal access token at {} (scopes: {}). \
              gitrust checks it, then keeps it in your OS keychain only.",
@@ -2101,12 +2107,16 @@ impl App {
                     detecting: false,
                     from_settings,
                 });
-                self.open_input(
-                    InputKind::GitlabHost,
-                    "Sign in to GitLab",
+                let mut hint = String::from(
                     "Your GitLab server's address, e.g. gitlab.example.com (gitlab.com works too). HTTPS only.",
-                    String::new(),
                 );
+                let current = accounts::signed_in(Provider::GitLab);
+                if let Some(old) = &current {
+                    hint.push_str("\n\n");
+                    hint.push_str(&accounts::replace_note(old));
+                }
+                let prefill = current.map(|a| a.host).unwrap_or_default();
+                self.open_input(InputKind::GitlabHost, "Sign in to GitLab", &hint, prefill);
             }
             Action::SignOut(i) => {
                 if let Some(Modal::Settings {

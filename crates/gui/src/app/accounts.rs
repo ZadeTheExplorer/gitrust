@@ -324,6 +324,20 @@ impl GitrustApp {
                 } else {
                     Provider::GitHub
                 };
+                let saved: Vec<Account> = self
+                    .acct
+                    .list
+                    .iter()
+                    .flatten()
+                    .map(|s| s.account.clone())
+                    .collect();
+                if let Some(old) = gitrust_core::accounts::would_replace(&saved, provider) {
+                    ui.label(
+                        RichText::new(gitrust_core::accounts::replace_note(old))
+                            .small()
+                            .color(theme::TEXT_DIM),
+                    );
+                }
                 if self.acct.gitlab {
                     ui.label("Server");
                     ui.add(
@@ -397,9 +411,10 @@ impl GitrustApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Tokens live in your OS keychain, never in gitrust's files. Git tries \
-                         ssh-agent and your credential helper first; an account's token is only \
-                         sent over HTTPS to that account's server.",
+                        "Tokens live in your OS keychain, never in gitrust's files. Push, pull \
+                         and fetch to a signed-in server use its token over HTTPS, so you aren't \
+                         asked to sign in again; other servers use ssh-agent and your git \
+                         credential helper.",
                     )
                     .small()
                     .color(theme::TEXT_DIM),

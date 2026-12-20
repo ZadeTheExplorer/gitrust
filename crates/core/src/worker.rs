@@ -2,10 +2,12 @@
 //! a [`Job`], a worker thread runs it, and the result comes back as an
 //! [`Event`] while the UI keeps painting.
 
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
@@ -14,6 +16,7 @@ use crate::branch_ops::{self, DeleteOutcome};
 use crate::compare::{self, Comparison};
 use crate::conflicts;
 use crate::git_ops::{self, CommitInfo, FileChange, FileDiff, Snapshot};
+use crate::logging::{self, Ms};
 use crate::partial::PartialFile;
 use crate::rebase::{self, RebasePlan};
 
@@ -295,22 +298,283 @@ pub fn format_elapsed(ms: u128) -> String {
     }
 }
 
+impl Job {
+    /// Short name for the performance log.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Job::Snapshot { .. } => "snapshot",
+            Job::Diff { .. } => "diff",
+            Job::History { .. } => "history",
+            Job::CommitFiles { .. } => "commit_files",
+            Job::CommitDiff { .. } => "commit_diff",
+            Job::Commit { .. } => "commit",
+            Job::Discard { .. } => "discard",
+            Job::Checkout { .. } => "checkout",
+            Job::CreateBranch { .. } => "create_branch",
+            Job::Fetch { .. } => "fetch",
+            Job::Pull { .. } => "pull",
+            Job::Push { .. } => "push",
+            Job::AddRepo { .. } => "add_repo",
+            Job::Compare { .. } => "compare",
+            Job::CompareDiff { .. } => "compare_diff",
+            Job::Undo { .. } => "undo",
+            Job::Stash { .. } => "stash",
+            Job::StashPop { .. } => "stash_pop",
+            Job::StashDrop { .. } => "stash_drop",
+            Job::Clone { .. } => "clone",
+            Job::Accounts => "accounts",
+            Job::SignIn { .. } => "sign_in",
+            Job::SignOut { .. } => "sign_out",
+            Job::RemoteRepos { .. } => "remote_repos",
+            Job::LoadRebasePlan { .. } => "load_rebase_plan",
+            Job::RewriteCommits { .. } => "rewrite_commits",
+            Job::ContinueOp { .. } => "continue_op",
+            Job::AbortOp { .. } => "abort_op",
+            Job::MarkResolved { .. } => "mark_resolved",
+            Job::Merge { .. } => "merge",
+            Job::Rebase { .. } => "rebase",
+            Job::RenameBranch { .. } => "rename_branch",
+            Job::DeleteBranch { .. } => "delete_branch",
+        }
+    }
+
+    /// Inputs worth logging (repo folder name, sizes). No tokens or messages.
+    fn log_details(&self) -> String {
+        fn repo_name(p: &Path) -> String {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        }
+        let mut d = String::new();
+        let repo = match self {
+            Job::Snapshot { repo, .. }
+            | Job::Diff { repo, .. }
+            | Job::History { repo, .. }
+            | Job::CommitFiles { repo, .. }
+            | Job::CommitDiff { repo, .. }
+            | Job::Commit { repo, .. }
+            | Job::Discard { repo, .. }
+            | Job::Checkout { repo, .. }
+            | Job::CreateBranch { repo, .. }
+            | Job::Fetch { repo }
+            | Job::Pull { repo }
+            | Job::Push { repo }
+            | Job::Compare { repo, .. }
+            | Job::CompareDiff { repo, .. }
+            | Job::Undo { repo }
+            | Job::Stash { repo }
+            | Job::StashPop { repo, .. }
+            | Job::StashDrop { repo, .. }
+            | Job::LoadRebasePlan { repo, .. }
+            | Job::RewriteCommits { repo, .. }
+            | Job::ContinueOp { repo }
+            | Job::AbortOp { repo }
+            | Job::MarkResolved { repo, .. }
+            | Job::Merge { repo, .. }
+            | Job::Rebase { repo, .. }
+            | Job::RenameBranch { repo, .. }
+            | Job::DeleteBranch { repo, .. } => Some(repo.as_path()),
+            Job::AddRepo { path, .. } => Some(path.as_path()),
+            Job::Clone { dest, .. } => Some(dest.as_path()),
+            Job::Accounts | Job::SignIn { .. } | Job::SignOut { .. } | Job::RemoteRepos { .. } => {
+                None
+            }
+        };
+        if let Some(r) = repo {
+            let _ = write!(d, "repo={}", repo_name(r));
+        }
+        match self {
+            Job::History { limit, .. } => {
+                let _ = write!(d, " limit={limit}");
+            }
+            Job::Commit {
+                include,
+                partial,
+                amend,
+                ..
+            } => {
+                let _ = write!(
+                    d,
+                    " files={} partial={} amend={amend}",
+                    include.len(),
+                    partial.len()
+                );
+            }
+            Job::Discard { paths, .. } => {
+                let _ = write!(d, " files={}", paths.len());
+            }
+            Job::RewriteCommits { plan, .. } => {
+                let _ = write!(d, " commits={}", plan.items.len());
+            }
+            Job::SignIn { host, .. } => {
+                let _ = write!(d, "host={host}");
+            }
+            _ => {}
+        }
+        d
+    }
+}
+
+impl Event {
+    /// `ok`/`err` plus result sizes, for the performance log.
+    fn log_outcome(&self) -> String {
+        fn res<T>(r: &Result<T, String>, size: impl FnOnce(&T) -> String) -> String {
+            match r {
+                Ok(v) => {
+                    let s = size(v);
+                    if s.is_empty() {
+                        "ok".into()
+                    } else {
+                        format!("ok {s}")
+                    }
+                }
+                Err(_) => "err".into(),
+            }
+        }
+        let none = |_: &_| String::new();
+        match self {
+            Event::Snapshot { result, .. } => res(result, |s: &Snapshot| {
+                format!("files={} branches={}", s.changes.len(), s.branches.len())
+            }),
+            Event::Diff { result, .. }
+            | Event::CommitDiff { result, .. }
+            | Event::CompareDiff { result, .. } => res(result, |d: &FileDiff| {
+                format!("lines={} truncated={}", d.lines.len(), d.truncated)
+            }),
+            Event::History { result, .. } => {
+                res(result, |h: &Vec<_>| format!("commits={}", h.len()))
+            }
+            Event::CommitFiles { result, .. } => {
+                res(result, |f: &Vec<_>| format!("files={}", f.len()))
+            }
+            Event::Compare { result, .. } => res(result, |c: &Comparison| {
+                format!(
+                    "ahead={} behind={} files={}",
+                    c.ahead.len(),
+                    c.behind.len(),
+                    c.files.len()
+                )
+            }),
+            Event::RebasePlan { result, .. } => res(result, |p: &RebasePlan| {
+                format!("commits={}", p.items.len())
+            }),
+            Event::OpDone { result, .. } | Event::Undone(result) => res(result, none),
+            Event::RepoAdded(r) | Event::Cloned(r) => res(r, |_| String::new()),
+            Event::Accounts(a) => format!("ok accounts={}", a.len()),
+            Event::SignedIn(r) => res(r, |_| String::new()),
+            Event::SignedOut(r) => res(r, |_| String::new()),
+            Event::RemoteRepos { result, .. } => {
+                res(result, |r: &Vec<_>| format!("repos={}", r.len()))
+            }
+            Event::BranchDeleted(r) => res(r, |_| String::new()),
+            Event::Progress(_) => String::new(),
+        }
+    }
+}
+
+/// Timing carried alongside a finished job's event, logged when the UI is
+/// done handling it (see [`Received`]).
+struct JobTiming {
+    name: &'static str,
+    details: String,
+    outcome: String,
+    queued: Instant,
+    started: Instant,
+    finished: Instant,
+}
+
+/// Returned with each event by [`Worker::try_recv`]. When dropped, after
+/// the UI has handled the event, it writes one `job` line to the log:
+/// total time from `Worker::run` to handled, split into run (git work),
+/// wait (event sitting in the channel until the UI picked it up) and
+/// handle (UI processing).
+pub struct Received {
+    timing: Option<JobTiming>,
+    picked: Instant,
+}
+
+impl Drop for Received {
+    fn drop(&mut self) {
+        let Some(t) = self.timing.take() else { return };
+        let now = Instant::now();
+        logging::record(
+            "job",
+            t.name,
+            Some(now - t.queued),
+            format_args!(
+                "run={} spawn={} wait={} handle={} {} {}",
+                Ms(t.finished - t.started),
+                Ms(t.started - t.queued),
+                Ms(self.picked - t.finished),
+                Ms(now - self.picked),
+                t.outcome,
+                t.details
+            ),
+        );
+    }
+}
+
 pub struct Worker {
-    tx: Sender<Event>,
-    pub rx: Receiver<Event>,
+    tx: Sender<(Event, Option<JobTiming>)>,
+    rx: Receiver<(Event, Option<JobTiming>)>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Jobs whose thread has not finished yet.
+    running: Arc<AtomicUsize>,
+}
+
+/// Decrements the running count when a job thread ends, even by panic.
+struct RunningGuard(Arc<AtomicUsize>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Worker {
     /// `wake` is called after every event is sent, so the UI can redraw
-    /// (egui: `request_repaint`; a TUI can ignore it and poll `rx`).
+    /// (egui: `request_repaint`; a TUI can ignore it and poll).
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (tx, rx) = unbounded();
         Self {
             tx,
             rx,
             wake: Arc::new(wake),
+            running: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// True while a job is running or a finished event has not been picked
+    /// up yet. A UI loop that blocks waiting for input (the TUI) should
+    /// only block briefly while this is true, or results sit unseen.
+    pub fn is_active(&self) -> bool {
+        self.running.load(Ordering::Acquire) > 0 || !self.rx.is_empty()
+    }
+
+    /// Next finished event, if any. Keep the [`Received`] alive until the
+    /// event is handled so the log can include the UI's handling time:
+    /// `while let Some((ev, _t)) = worker.try_recv() { … }`.
+    pub fn try_recv(&self) -> Option<(Event, Received)> {
+        let (ev, timing) = self.rx.try_recv().ok()?;
+        Some((
+            ev,
+            Received {
+                timing,
+                picked: Instant::now(),
+            },
+        ))
+    }
+
+    /// Waits up to `timeout` for the next event (tests).
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<(Event, Received)> {
+        let (ev, timing) = self.rx.recv_timeout(timeout).ok()?;
+        Some((
+            ev,
+            Received {
+                timing,
+                picked: Instant::now(),
+            },
+        ))
     }
 
     /// Runs a job on its own thread. Read-only jobs carry a generation
@@ -318,11 +582,28 @@ impl Worker {
     pub fn run(&self, job: Job) {
         let tx = self.tx.clone();
         let wake = self.wake.clone();
+        let queued = Instant::now();
+        let log = logging::enabled().then(|| (job.name(), job.log_details()));
+        self.running.fetch_add(1, Ordering::AcqRel);
+        let running = RunningGuard(self.running.clone());
         thread::Builder::new()
             .name("gitrust-job".into())
             .spawn(move || {
+                let _running = running;
+                let started = Instant::now();
                 let send = |e: Event| {
-                    let _ = tx.send(e);
+                    let timing = match (&log, &e) {
+                        (_, Event::Progress(_)) | (None, _) => None,
+                        (Some((name, details)), _) => Some(JobTiming {
+                            name,
+                            details: details.clone(),
+                            outcome: e.log_outcome(),
+                            queued,
+                            started,
+                            finished: Instant::now(),
+                        }),
+                    };
+                    let _ = tx.send((e, timing));
                     wake();
                 };
                 let progress = |msg: String| send(Event::Progress(msg));
@@ -485,5 +766,31 @@ impl Worker {
                 }
             })
             .expect("spawn worker thread");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_until_result_is_picked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Worker::new(|| {});
+        assert!(!w.is_active());
+        w.run(Job::Snapshot {
+            generation: 1,
+            repo: dir.path().to_path_buf(), // not a repo: an error is fine
+        });
+        assert!(w.is_active());
+        // Finished but not picked up: still active, so the UI keeps polling.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while w.running.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(w.is_active());
+        let (ev, _t) = w.try_recv().expect("snapshot event");
+        assert!(matches!(ev, Event::Snapshot { generation: 1, .. }));
+        assert!(!w.is_active());
     }
 }

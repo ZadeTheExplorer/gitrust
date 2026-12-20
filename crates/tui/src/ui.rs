@@ -2868,6 +2868,13 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 ),
                 k(",", "settings"),
                 k("q  Ctrl+C", "quit"),
+                Line::styled(
+                    match &app.log_dir {
+                        Some(d) => format!("Performance log: {}", d.display()),
+                        None => "Performance log: off".to_string(),
+                    },
+                    theme::dim(),
+                ),
             ];
             // Default-size terminals (30 rows) can't show it all: scroll.
             let view = Rect {

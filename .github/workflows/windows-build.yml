@@ -1,0 +1,82 @@
+name: Windows build
+
+# Manual only: run it from the Actions tab ("Run workflow") and pick a branch.
+# There are deliberately no push or pull_request triggers.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build:
+    name: Build portable exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # .cargo/config.toml adds +crt-static for this target. libgit2, libssh2
+      # and zlib are built from source and linked in (vendored-libgit2); HTTPS
+      # uses Windows' built-in WinHTTP, so no OpenSSL DLL is needed.
+      - name: Build desktop app
+        run: cargo build --release --locked --target $env:TARGET -p gitrust
+
+      # The TUI package only exists once the repo is a cargo workspace.
+      - name: Build TUI (if present)
+        id: tui
+        shell: pwsh
+        run: |
+          $pkgs = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($pkgs.packages.name -contains 'gitrust-tui') {
+            cargo build --release --locked --target $env:TARGET -p gitrust-tui
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "present=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "No gitrust-tui package on this branch; skipping."
+            "present=false" >> $env:GITHUB_OUTPUT
+          }
+
+      # Fail the run if an exe still needs the VC++ runtime DLLs, so a broken
+      # static link is caught here and not on someone's machine.
+      - name: Check exes are self-contained
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $exes = Get-ChildItem "target\$env:TARGET\release\*.exe"
+          $bad = $false
+          foreach ($exe in $exes) {
+            $deps = & $dumpbin.FullName /nologo /dependents $exe.FullName
+            Write-Host "== $($exe.Name)"; $deps | Select-String '\.dll' | ForEach-Object { Write-Host $_.Line.Trim() }
+            if ($deps -match '(?i)vcruntime|msvcp|api-ms-win-crt') {
+              Write-Error "$($exe.Name) depends on the VC++ runtime"; $bad = $true
+            }
+          }
+          if ($bad) { exit 1 }
+
+      - name: Upload gitrust.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitrust-windows-x64
+          path: target/${{ env.TARGET }}/release/gitrust.exe
+          if-no-files-found: error
+
+      - name: Upload gitrust-tui.exe
+        if: steps.tui.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitrust-tui-windows-x64
+          path: target/${{ env.TARGET }}/release/gitrust-tui.exe
+          if-no-files-found: error

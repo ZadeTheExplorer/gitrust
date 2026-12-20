@@ -43,6 +43,10 @@ cargo test
 
 Linux needs the usual windowing libs at runtime (`libxkbcommon-x11`, Vulkan or GL drivers) and OpenSSL headers to build (`libssl-dev`).
 
+### Windows exe
+
+The **Windows build** workflow runs only when started by hand: Actions → Windows build → Run workflow, then pick a branch. It produces a portable `gitrust.exe` (and `gitrust-tui.exe` once the TUI is in the tree) as run artifacts. The exe has the C runtime, libgit2 and libssh2 linked in, so it runs on a clean Windows 10/11 machine with nothing to install. Windows SmartScreen will warn on first launch because the exe is unsigned.
+
 ## Layout
 
 | File | Purpose |

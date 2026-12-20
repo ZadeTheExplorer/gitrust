@@ -22,7 +22,7 @@ fn repo(dir: &Path) -> PathBuf {
     cfg.set_str("user.name", "T").unwrap();
     cfg.set_str("user.email", "t@example.com").unwrap();
     fs::write(root.join("a.txt"), "1\n2\n3\n").unwrap();
-    commit(&root, &["a.txt".into()], "base commit").unwrap();
+    commit(&root, &["a.txt".into()], "base commit", false).unwrap();
     root
 }
 
@@ -210,7 +210,7 @@ fn double_click_branch_checks_it_out_and_wheel_scrolls() {
     // Wheel over the history list moves its offset, not the selection.
     for i in 0..30 {
         fs::write(root.join("a.txt"), format!("{i}\n")).unwrap();
-        commit(&root, &["a.txt".into()], &format!("c{i}")).unwrap();
+        commit(&root, &["a.txt".into()], &format!("c{i}"), false).unwrap();
     }
     h.click(|a| *a == Action::SetTab(Tab::History));
     h.wait(
@@ -374,7 +374,7 @@ fn dump_screens() {
         "fn main() {\n    let name = \"world\";\n    println!(\"hello {name}\");\n}\n",
     )
     .unwrap();
-    commit(&root, &["src/main.rs".into()], "Add main").unwrap();
+    commit(&root, &["src/main.rs".into()], "Add main", false).unwrap();
     create_branch(&root, "feature/login", true).unwrap();
     fs::write(root.join("a.txt"), "1\nTWO\n3\nfour\n").unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {\n    let name = std::env::args().nth(1).unwrap_or(\"world\".into());\n    greet(&name);\n}\n\nfn greet(name: &str) {\n    println!(\"hello {name}\");\n}\n").unwrap();
@@ -387,6 +387,7 @@ fn dump_screens() {
         &root,
         &["a.txt".into(), "src/main.rs".into(), "src/auth.rs".into()],
         "Add login flow",
+        false,
     )
     .unwrap();
     fs::write(
@@ -400,7 +401,7 @@ fn dump_screens() {
     let mut h = Harness::new(state);
     h.app.open_repo(root.clone());
     h.wait("snap", |a| a.snapshot.is_some() && a.diff.is_some());
-    let mut shot = |h: &mut Harness, name: &str| {
+    let shot = |h: &mut Harness, name: &str| {
         h.draw();
         fs::write(
             dir.join(format!("{name}.html")),

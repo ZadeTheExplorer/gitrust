@@ -9,20 +9,10 @@ use std::path::Path;
 
 use git2::{Delta, DiffFindOptions, DiffOptions, Oid, Repository, Sort};
 
-use crate::git_ops::{ChangeKind, FileDiff, Result, collect_file_diff};
+use crate::git_ops::{ChangeKind, CommitInfo, FileDiff, Result, commit_info, render_diff};
 
 /// Commits listed per side are capped; `*_truncated` says when more exist.
 pub const MAX_COMPARE_COMMITS: usize = 2_000;
-
-#[derive(Clone, Debug)]
-pub struct CommitInfo {
-    pub id: String,
-    pub short_id: String,
-    pub summary: String,
-    pub author: String,
-    /// Seconds since the Unix epoch.
-    pub time: i64,
-}
 
 #[derive(Clone, Debug)]
 pub struct FileStat {
@@ -76,14 +66,7 @@ fn commits_between(repo: &Repository, include: Oid, hide: Oid) -> Result<(Vec<Co
         }
         let oid = oid.map_err(err)?;
         let c = repo.find_commit(oid).map_err(err)?;
-        let id = oid.to_string();
-        out.push(CommitInfo {
-            short_id: id[..7.min(id.len())].to_string(),
-            id,
-            summary: c.summary().ok().flatten().unwrap_or("").to_string(),
-            author: c.author().name().unwrap_or("").to_string(),
-            time: c.time().seconds(),
-        });
+        out.push(commit_info(&c));
     }
     Ok((out, false))
 }
@@ -218,7 +201,7 @@ pub fn compare_file_diff(
         find.renames(true);
         diff.find_similar(Some(&mut find)).map_err(err)?;
     }
-    collect_file_diff(&diff, path)
+    render_diff(&diff, path)
 }
 
 /// A sensible default base branch: `origin/HEAD`'s target, else the first
@@ -242,33 +225,6 @@ pub fn default_base(repo_path: &Path) -> Option<String> {
     None
 }
 
-/// Commits reachable from HEAD, newest first (for a simple log view).
-pub fn log(repo_path: &Path, limit: usize) -> Result<Vec<CommitInfo>> {
-    let repo = Repository::open(repo_path).map_err(err)?;
-    let head = match repo.head() {
-        Ok(h) => h.peel_to_commit().map_err(err)?.id(),
-        Err(_) => return Ok(Vec::new()),
-    };
-    let mut walk = repo.revwalk().map_err(err)?;
-    walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)
-        .map_err(err)?;
-    walk.push(head).map_err(err)?;
-    let mut out = Vec::new();
-    for oid in walk.take(limit) {
-        let oid = oid.map_err(err)?;
-        let c = repo.find_commit(oid).map_err(err)?;
-        let id = oid.to_string();
-        out.push(CommitInfo {
-            short_id: id[..7].to_string(),
-            id,
-            summary: c.summary().ok().flatten().unwrap_or("").to_string(),
-            author: c.author().name().unwrap_or("").to_string(),
-            time: c.time().seconds(),
-        });
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,7 +244,7 @@ mod tests {
             "keep this content around\nline two\nline three\n",
         )
         .unwrap();
-        commit(&root, &["a.txt".into(), "old.txt".into()], "base").unwrap();
+        commit(&root, &["a.txt".into(), "old.txt".into()], "base", false).unwrap();
         root
     }
 
@@ -321,13 +277,14 @@ mod tests {
                 "renamed.txt".into(),
             ],
             "feature work",
+            false,
         )
         .unwrap();
 
         // A commit only on main must not appear as a change in the files list.
         checkout_branch(&root, &main, false).unwrap();
         fs::write(root.join("main_only.txt"), "m\n").unwrap();
-        commit(&root, &["main_only.txt".into()], "main work").unwrap();
+        commit(&root, &["main_only.txt".into()], "main work", false).unwrap();
 
         assert_eq!(default_base(&root).as_deref(), Some(main.as_str()));
         let cmp = compare(&root, &main, "feature").unwrap();
@@ -358,18 +315,5 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = repo_with_main(tmp.path());
         assert!(compare(&root, "nope", "HEAD").unwrap_err().contains("nope"));
-    }
-
-    #[test]
-    fn log_lists_newest_first() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = repo_with_main(tmp.path());
-        fs::write(root.join("b.txt"), "b\n").unwrap();
-        commit(&root, &["b.txt".into()], "second").unwrap();
-        let l = log(&root, 10).unwrap();
-        assert_eq!(
-            l.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(),
-            ["second", "base"]
-        );
     }
 }

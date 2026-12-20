@@ -4,7 +4,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gitrust_core::compare::{CommitInfo, Comparison};
+use gitrust_core::compare::Comparison;
+use gitrust_core::git_ops::CommitInfo;
 use gitrust_core::git_ops::{FileDiff, LineKind};
 use gitrust_core::github::TokenSource;
 use gitrust_core::ide;
@@ -1003,7 +1004,7 @@ fn commit_rows(commits: &[CommitInfo], width: usize) -> Vec<Line<'static>> {
             let sum_w = width.saturating_sub(8 + author_w + when_w + 3);
             let summary: String = clean(&c.summary).chars().take(sum_w).collect();
             Line::from(vec![
-                Span::styled(format!("{} ", c.short_id), theme::accent()),
+                Span::styled(format!("{} ", &c.id[..7.min(c.id.len())]), theme::accent()),
                 Span::raw(format!("{summary:<sum_w$} ")),
                 Span::styled(
                     format!("{:<author_w$} ", truncate(&clean(&c.author), author_w)),

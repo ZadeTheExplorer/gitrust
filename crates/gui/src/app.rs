@@ -9,7 +9,9 @@ use egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::theme;
-use gitrust_core::git_ops::{ChangeKind, FileDiff, LineKind, Snapshot};
+use gitrust_core::git_ops::{
+    self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot,
+};
 use gitrust_core::worker::{Event, Job, Op, Worker};
 
 const STORAGE_KEY: &str = "gitrust-state";
@@ -26,6 +28,44 @@ enum Popup {
     None,
     Repos,
     Branches,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
+enum Tab {
+    #[default]
+    Changes,
+    History,
+}
+
+const HISTORY_PAGE: usize = 500;
+
+#[derive(Default)]
+struct HistoryState {
+    commits: Vec<CommitInfo>,
+    generation: u64,
+    limit: usize,
+    loading: bool,
+    /// HEAD the list was loaded for; reload when it moves.
+    loaded_head: Option<String>,
+    selected: Option<String>,
+    files: Vec<FileChange>,
+    files_gen: u64,
+    selected_file: Option<String>,
+    diff: Option<FileDiff>,
+    diff_gen: u64,
+    diff_loading: bool,
+}
+
+#[derive(Default)]
+struct CloneDialog {
+    open: bool,
+    url: String,
+    parent: String,
+}
+
+enum Confirm {
+    DiscardFiles(Vec<String>),
+    DropStash(usize, String),
 }
 
 struct Toast {
@@ -49,7 +89,6 @@ pub struct GitrustApp {
     excluded: HashSet<String>,
     selected_file: Option<String>,
     diff: Option<FileDiff>,
-    diff_width: f32,
     diff_gen: u64,
     diff_loading: bool,
 
@@ -64,7 +103,12 @@ pub struct GitrustApp {
     branch_filter: String,
     new_branch: String,
     add_path: String,
-    confirm_discard: Option<Vec<String>>,
+    confirm: Option<Confirm>,
+
+    tab: Tab,
+    hist: HistoryState,
+    amend: bool,
+    clone: CloneDialog,
 }
 
 impl GitrustApp {
@@ -89,7 +133,6 @@ impl GitrustApp {
             excluded: HashSet::new(),
             selected_file: None,
             diff: None,
-            diff_width: 0.0,
             diff_gen: 0,
             diff_loading: false,
             summary: String::new(),
@@ -101,7 +144,16 @@ impl GitrustApp {
             branch_filter: String::new(),
             new_branch: String::new(),
             add_path: String::new(),
-            confirm_discard: None,
+            confirm: None,
+            tab: Tab::Changes,
+            hist: HistoryState::default(),
+            amend: false,
+            clone: CloneDialog {
+                parent: std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
         };
         // Allow `gitrust <path>` to open/add a repository directly.
         if let Some(arg) = std::env::args().nth(1) {
@@ -169,6 +221,61 @@ impl GitrustApp {
         self.worker.run(job);
     }
 
+    fn load_history(&mut self) {
+        let Some(repo) = self.current_repo().map(Path::to_path_buf) else {
+            return;
+        };
+        if self.hist.limit == 0 {
+            self.hist.limit = HISTORY_PAGE;
+        }
+        self.hist.generation += 1;
+        self.hist.loading = true;
+        self.worker.run(Job::History {
+            generation: self.hist.generation,
+            repo,
+            limit: self.hist.limit,
+        });
+    }
+
+    fn history_stale(&self) -> bool {
+        let head = self.snapshot.as_ref().and_then(|s| s.head_oid.clone());
+        !self.hist.loading && (self.hist.loaded_head != head || self.hist.limit == 0)
+    }
+
+    fn select_commit(&mut self, id: String) {
+        let Some(repo) = self.current_repo().map(Path::to_path_buf) else {
+            return;
+        };
+        self.hist.selected = Some(id.clone());
+        self.hist.files.clear();
+        self.hist.selected_file = None;
+        self.hist.diff = None;
+        self.hist.files_gen += 1;
+        self.worker.run(Job::CommitFiles {
+            generation: self.hist.files_gen,
+            repo,
+            id,
+        });
+    }
+
+    fn select_commit_file(&mut self, file: String) {
+        let (Some(repo), Some(id)) = (
+            self.current_repo().map(Path::to_path_buf),
+            self.hist.selected.clone(),
+        ) else {
+            return;
+        };
+        self.hist.selected_file = Some(file.clone());
+        self.hist.diff_gen += 1;
+        self.hist.diff_loading = true;
+        self.worker.run(Job::CommitDiff {
+            generation: self.hist.diff_gen,
+            repo,
+            id,
+            file,
+        });
+    }
+
     fn switch_repo(&mut self, idx: usize) {
         self.persisted.current = Some(idx);
         self.snapshot = None;
@@ -179,6 +286,8 @@ impl GitrustApp {
         self.summary.clear();
         self.description.clear();
         self.popup = Popup::None;
+        self.hist = HistoryState::default();
+        self.amend = false;
         self.refresh();
     }
 
@@ -225,6 +334,9 @@ impl GitrustApp {
                             self.snapshot = Some(snap);
                             self.snap_error = None;
                             self.request_diff();
+                            if self.tab == Tab::History && self.history_stale() {
+                                self.load_history();
+                            }
                         }
                         Err(e) => self.snap_error = Some(e),
                     }
@@ -236,8 +348,6 @@ impl GitrustApp {
                     self.diff_loading = false;
                     match result {
                         Ok(d) => {
-                            let max_chars = d.lines.iter().map(|l| l.text.len()).max().unwrap_or(0);
-                            self.diff_width = max_chars as f32;
                             self.diff = Some(d);
                         }
                         Err(e) => {
@@ -257,12 +367,101 @@ impl GitrustApp {
                             if op == Op::Commit {
                                 self.summary.clear();
                                 self.description.clear();
+                                self.amend = false;
                             }
                             self.notify(msg, false);
                         }
                         Err(e) => self.notify(e, true),
                     }
                     self.refresh();
+                }
+                Event::History { generation, result } => {
+                    if generation != self.hist.generation {
+                        continue;
+                    }
+                    self.hist.loading = false;
+                    match result {
+                        Ok(commits) => {
+                            self.hist.commits = commits;
+                            self.hist.loaded_head =
+                                self.snapshot.as_ref().and_then(|s| s.head_oid.clone());
+                            let still_there =
+                                self.hist.selected.as_ref().is_some_and(|id| {
+                                    self.hist.commits.iter().any(|c| &c.id == id)
+                                });
+                            if !still_there {
+                                match self.hist.commits.first().map(|c| c.id.clone()) {
+                                    Some(id) => self.select_commit(id),
+                                    None => {
+                                        self.hist.selected = None;
+                                        self.hist.files.clear();
+                                        self.hist.diff = None;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => self.notify(format!("History failed: {e}"), true),
+                    }
+                }
+                Event::CommitFiles { generation, result } => {
+                    if generation != self.hist.files_gen {
+                        continue;
+                    }
+                    match result {
+                        Ok(files) => {
+                            let first = files.first().map(|f| f.path.clone());
+                            self.hist.files = files;
+                            if let Some(f) = first {
+                                self.select_commit_file(f);
+                            }
+                        }
+                        Err(e) => self.notify(format!("Could not read commit: {e}"), true),
+                    }
+                }
+                Event::CommitDiff { generation, result } => {
+                    if generation != self.hist.diff_gen {
+                        continue;
+                    }
+                    self.hist.diff_loading = false;
+                    match result {
+                        Ok(d) => self.hist.diff = Some(d),
+                        Err(e) => {
+                            self.hist.diff = None;
+                            self.notify(format!("Diff failed: {e}"), true);
+                        }
+                    }
+                }
+                Event::Undone(result) => {
+                    self.busy = None;
+                    self.progress = None;
+                    match result {
+                        Ok(message) => {
+                            let (summary, desc) =
+                                message.split_once('\n').unwrap_or((&message, ""));
+                            self.summary = summary.trim().to_string();
+                            self.description = desc.trim().to_string();
+                            self.tab = Tab::Changes;
+                            self.notify(
+                                "Undid last commit. Its changes are back in your working tree.",
+                                false,
+                            );
+                        }
+                        Err(e) => self.notify(e, true),
+                    }
+                    self.refresh();
+                }
+                Event::Cloned(result) => {
+                    self.busy = None;
+                    self.progress = None;
+                    match result {
+                        Ok(path) => {
+                            self.clone.open = false;
+                            self.clone.url.clear();
+                            self.notify("Cloned repository", false);
+                            self.add_repo(path);
+                        }
+                        Err(e) => self.notify(format!("Clone failed: {e}"), true),
+                    }
                 }
                 Event::RepoAdded(result) => match result {
                     Ok(path) => self.add_repo(path),
@@ -365,6 +564,7 @@ impl GitrustApp {
         let mut open_idx = None;
         let mut remove_idx = None;
         let mut pick = None::<bool>;
+        let mut open_clone = false;
         let resp = egui::Window::new("repos")
             .title_bar(false)
             .resizable(false)
@@ -408,6 +608,9 @@ impl GitrustApp {
                     if ui.button("Create new…").clicked() {
                         pick = Some(true);
                     }
+                    if ui.button("Clone…").clicked() {
+                        open_clone = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     let r = ui.add(
@@ -439,6 +642,10 @@ impl GitrustApp {
                 Some(c) if c > i => self.persisted.current = Some(c - 1),
                 _ => {}
             }
+        }
+        if open_clone {
+            self.clone.open = true;
+            self.popup = Popup::None;
         }
         if let Some(init) = pick {
             // The native dialog is modal anyway; running it here is fine.
@@ -564,10 +771,63 @@ impl GitrustApp {
         let state_note = snap.state_note.clone();
 
         // Commit box pinned to the bottom of the sidebar.
+        let can_amend = snap.head_oid.is_some() && !snap.head_pushed && snap.state_note.is_none();
+        let head_message = snap.head_message.clone().unwrap_or_default();
+        let head_summary = head_message.lines().next().unwrap_or("").to_string();
+        let stashes = snap.stashes.clone();
+        if !can_amend {
+            self.amend = false;
+        }
         Panel::bottom("commit_box")
             .resizable(false)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(10.0))
             .show(ui, |ui| {
+                if !stashes.is_empty() {
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("Stashed changes ({})", stashes.len())).strong(),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for st in &stashes {
+                            ui.horizontal(|ui| {
+                                let label = st.message.trim_start_matches("On ").to_string();
+                                ui.label(RichText::new(&label).small().color(theme::TEXT_DIM))
+                                    .on_hover_text(&st.message);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Discard").clicked() {
+                                        self.confirm = Some(Confirm::DropStash(st.index, label.clone()));
+                                    }
+                                    if ui
+                                        .add_enabled(self.busy.is_none(), egui::Button::new("Restore").small())
+                                        .on_hover_text("Apply these changes to your working tree and remove the stash")
+                                        .clicked()
+                                        && let Some(repo) = self.current_repo().map(Path::to_path_buf)
+                                    {
+                                        self.start_op(Op::StashPop, Job::StashPop { repo, index: st.index });
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    ui.separator();
+                }
+                if can_amend && !self.amend {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Last commit:").small().color(theme::TEXT_DIM));
+                        let short: String = head_summary.chars().take(28).collect();
+                        ui.label(RichText::new(short).small()).on_hover_text(&head_summary);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(self.busy.is_none(), egui::Button::new("Undo").small())
+                                .on_hover_text("Undo the last commit and keep its changes")
+                                .clicked()
+                                && let Some(repo) = self.current_repo().map(Path::to_path_buf)
+                            {
+                                self.start_op(Op::Undo, Job::Undo { repo });
+                            }
+                        });
+                    });
+                }
                 if let Some(note) = &state_note {
                     ui.colored_label(theme::CONFLICT, note);
                 }
@@ -582,21 +842,37 @@ impl GitrustApp {
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
-                let can_commit =
-                    !self.summary.trim().is_empty() && included > 0 && self.busy.is_none();
-                let label = RichText::new(format!("Commit {included} file(s) to {branch}"))
-                    .strong()
-                    .color(if can_commit {
-                        Color32::BLACK
+                if can_amend
+                    && ui
+                        .checkbox(&mut self.amend, "Amend last commit")
+                        .on_hover_text("Replace the last (unpushed) commit with these changes and message")
+                        .changed()
+                    && self.amend
+                    && self.summary.trim().is_empty()
+                {
+                    let (s, d) = head_message.split_once('\n').unwrap_or((&head_message, ""));
+                    self.summary = s.trim().to_string();
+                    self.description = d.trim().to_string();
+                }
+                let can_commit = !self.summary.trim().is_empty()
+                    && (included > 0 || self.amend)
+                    && self.busy.is_none();
+                let text = if self.amend {
+                    if included > 0 {
+                        format!("Amend last commit (+{included} file(s))")
                     } else {
-                        theme::TEXT_DIM
-                    });
+                        "Amend last commit".to_string()
+                    }
+                } else {
+                    format!("Commit {included} file(s) to {branch}")
+                };
+                let label = RichText::new(text).strong().color(if can_commit {
+                    Color32::BLACK
+                } else {
+                    theme::TEXT_DIM
+                });
                 let btn = egui::Button::new(label)
-                    .fill(if can_commit {
-                        theme::ACCENT
-                    } else {
-                        theme::SURFACE
-                    })
+                    .fill(if can_commit { theme::ACCENT } else { theme::SURFACE })
                     .min_size(vec2(ui.available_width(), 32.0));
                 let shortcut =
                     ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter)) && can_commit;
@@ -623,11 +899,7 @@ impl GitrustApp {
                     if let Some(repo) = self.current_repo().map(Path::to_path_buf) {
                         self.start_op(
                             Op::Commit,
-                            Job::Commit {
-                                repo,
-                                include,
-                                message,
-                            },
+                            Job::Commit { repo, include, message, amend: self.amend },
                         );
                     }
                 }
@@ -635,6 +907,7 @@ impl GitrustApp {
 
         // Header with select-all.
         let snap = self.snapshot.as_ref().unwrap();
+        let mut stash_clicked = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let mut all = included == total && total > 0;
@@ -652,11 +925,26 @@ impl GitrustApp {
                 ))
                 .strong(),
             );
-            if self.snap_inflight {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.spinner());
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if total > 0
+                    && ui
+                        .add_enabled(self.busy.is_none(), egui::Button::new("Stash").small())
+                        .on_hover_text("Stash all changes, including new files")
+                        .clicked()
+                {
+                    stash_clicked = true;
+                }
+                if self.snap_inflight {
+                    ui.spinner();
+                }
+            });
         });
         ui.separator();
+        if stash_clicked && let Some(repo) = self.current_repo().map(Path::to_path_buf) {
+            self.start_op(Op::Stash, Job::Stash { repo });
+            return;
+        }
+        let snap = self.snapshot.as_ref().unwrap();
 
         if total == 0 {
             ui.add_space(20.0);
@@ -779,7 +1067,7 @@ impl GitrustApp {
             self.request_diff();
         }
         if let Some(d) = discard {
-            self.confirm_discard = Some(d);
+            self.confirm = Some(Confirm::DiscardFiles(d));
         }
         if let Some(c) = copy {
             ui.ctx().copy_text(c);
@@ -787,105 +1075,12 @@ impl GitrustApp {
     }
 
     fn diff_view(&mut self, ui: &mut Ui) {
-        let Some(diff) = &self.diff else {
-            ui.centered_and_justified(|ui| {
-                let msg = if self.diff_loading {
-                    "Loading diff…"
-                } else {
-                    "Select a file to see its changes"
-                };
-                ui.label(RichText::new(msg).color(theme::TEXT_DIM));
-            });
-            return;
-        };
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&diff.path).monospace().strong());
-            if self.diff_loading {
-                ui.spinner();
-            }
-        });
-        ui.separator();
-
-        if diff.binary {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Binary file changed").color(theme::TEXT_DIM));
-            });
-            return;
-        }
-        if diff.truncated {
-            ui.colored_label(
-                theme::MODIFIED,
-                format!(
-                    "Diff truncated to the first {} lines.",
-                    gitrust_core::git_ops::MAX_DIFF_LINES
-                ),
-            );
-        }
-
-        let font = FontId::monospace(13.0);
-        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
-        let row_h = 18.0;
-        let gutter = 92.0;
-        let content_w = (gutter + self.diff_width * char_w + 24.0).max(ui.available_width());
-
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ScrollArea::both().auto_shrink([false, false]).show_rows(
+        draw_diff(
             ui,
-            row_h,
-            diff.lines.len(),
-            |ui, range| {
-                for line in &diff.lines[range] {
-                    let (rect, _) = ui.allocate_exact_size(vec2(content_w, row_h), Sense::hover());
-                    let painter = ui.painter();
-                    let (bg, fg, sign) = match line.kind {
-                        LineKind::Added => (theme::ADDED_BG, theme::ADDED, "+"),
-                        LineKind::Removed => (theme::REMOVED_BG, theme::REMOVED, "-"),
-                        LineKind::Hunk => (theme::HUNK_BG, theme::RENAMED, ""),
-                        LineKind::Meta => (Color32::TRANSPARENT, theme::TEXT_DIM, ""),
-                        LineKind::Context => (Color32::TRANSPARENT, theme::TEXT, " "),
-                    };
-                    if bg != Color32::TRANSPARENT {
-                        painter.rect_filled(rect, 0.0, bg);
-                    }
-                    let y = rect.center().y;
-                    let num = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
-                    let small = FontId::monospace(11.5);
-                    painter.text(
-                        egui::pos2(rect.left() + 36.0, y),
-                        Align2::RIGHT_CENTER,
-                        num(line.old_no),
-                        small.clone(),
-                        theme::TEXT_DIM,
-                    );
-                    painter.text(
-                        egui::pos2(rect.left() + 74.0, y),
-                        Align2::RIGHT_CENTER,
-                        num(line.new_no),
-                        small,
-                        theme::TEXT_DIM,
-                    );
-                    let text_color = if line.kind == LineKind::Context {
-                        theme::TEXT
-                    } else {
-                        fg
-                    };
-                    painter.text(
-                        egui::pos2(rect.left() + 80.0, y),
-                        Align2::LEFT_CENTER,
-                        sign,
-                        font.clone(),
-                        fg,
-                    );
-                    painter.text(
-                        egui::pos2(rect.left() + gutter, y),
-                        Align2::LEFT_CENTER,
-                        &line.text,
-                        font.clone(),
-                        text_color,
-                    );
-                }
-            },
+            "work_diff",
+            self.diff.as_ref(),
+            self.diff_loading,
+            "Select a file to see its changes",
         );
     }
 
@@ -913,6 +1108,12 @@ impl GitrustApp {
                 && let Some(path) = rfd::FileDialog::new().pick_folder()
             {
                 self.start_op(Op::AddRepo, Job::AddRepo { path, init: true });
+            }
+            if ui
+                .add(egui::Button::new("Clone a repository…").min_size(vec2(260.0, 34.0)))
+                .clicked()
+            {
+                self.clone.open = true;
             }
             ui.add_space(8.0);
             ui.label(
@@ -947,48 +1148,397 @@ impl GitrustApp {
         });
     }
 
-    fn discard_dialog(&mut self, ctx: &egui::Context) {
-        let Some(paths) = self.confirm_discard.clone() else {
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = &self.confirm else {
             return;
         };
+        let (title, lines, button): (&str, Vec<String>, &str) = match confirm {
+            Confirm::DiscardFiles(paths) => (
+                "Discard changes?",
+                std::iter::once("This permanently discards your changes to:".to_string())
+                    .chain(paths.iter().take(10).cloned())
+                    .collect(),
+                "Discard",
+            ),
+            Confirm::DropStash(_, label) => (
+                "Discard stash?",
+                vec![
+                    "This permanently deletes the stashed changes:".to_string(),
+                    label.clone(),
+                ],
+                "Discard stash",
+            ),
+        };
         let mut close = false;
-        egui::Window::new("Discard changes?")
+        let mut go = false;
+        egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label("This permanently discards your changes to:");
-                for p in paths.iter().take(10) {
-                    ui.label(RichText::new(p).monospace());
+                for (i, l) in lines.iter().enumerate() {
+                    if i == 0 {
+                        ui.label(l);
+                    } else {
+                        ui.label(RichText::new(l).monospace());
+                    }
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Discard").color(Color32::BLACK))
+                            egui::Button::new(RichText::new(button).color(Color32::BLACK))
                                 .fill(theme::REMOVED),
                         )
                         .clicked()
                     {
-                        if let Some(repo) = self.current_repo().map(Path::to_path_buf) {
-                            self.start_op(
-                                Op::Discard,
-                                Job::Discard {
-                                    repo,
-                                    paths: paths.clone(),
-                                },
-                            );
-                        }
-                        close = true;
+                        go = true;
                     }
                     if ui.button("Cancel").clicked() {
                         close = true;
                     }
                 });
             });
-        if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.confirm_discard = None;
+        if go
+            && let Some(repo) = self.current_repo().map(Path::to_path_buf)
+            && let Some(c) = self.confirm.take()
+        {
+            match c {
+                Confirm::DiscardFiles(paths) => {
+                    self.start_op(Op::Discard, Job::Discard { repo, paths })
+                }
+                Confirm::DropStash(index, _) => {
+                    self.start_op(Op::StashDrop, Job::StashDrop { repo, index })
+                }
+            }
         }
+        if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.confirm = None;
+        }
+    }
+
+    fn clone_dialog(&mut self, ctx: &egui::Context) {
+        if !self.clone.open {
+            return;
+        }
+        let mut close = false;
+        let mut start = None;
+        let mut pick = false;
+        let url = git_ops::normalize_clone_url(&self.clone.url);
+        let name = git_ops::repo_name_from_url(&url);
+        let dest = PathBuf::from(self.clone.parent.trim()).join(&name);
+        let cloning = self.busy == Some(Op::Clone);
+        egui::Window::new("Clone a repository")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label("Repository URL or GitHub owner/name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.clone.url)
+                        .hint_text("owner/repo  or  https://github.com/owner/repo.git")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+                ui.label("Local folder");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.clone.parent).desired_width(360.0));
+                    if ui.button("Choose…").clicked() {
+                        pick = true;
+                    }
+                });
+                if !name.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Clones into {}", dest.display()))
+                            .small()
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = !name.is_empty()
+                        && !self.clone.parent.trim().is_empty()
+                        && self.busy.is_none();
+                    if ui
+                        .add_enabled(
+                            ok,
+                            egui::Button::new(RichText::new("Clone").color(Color32::BLACK))
+                                .fill(theme::ACCENT),
+                        )
+                        .clicked()
+                    {
+                        start = Some((url.clone(), dest.clone()));
+                    }
+                    if ui
+                        .add_enabled(!cloning, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    if cloning {
+                        ui.spinner();
+                    }
+                });
+            });
+        if pick && let Some(p) = rfd::FileDialog::new().pick_folder() {
+            self.clone.parent = p.display().to_string();
+        }
+        if let Some((url, dest)) = start {
+            self.start_op(Op::Clone, Job::Clone { url, dest });
+        }
+        if close || (!cloning && ctx.input(|i| i.key_pressed(Key::Escape))) {
+            self.clone.open = false;
+        }
+    }
+
+    fn tab_bar(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.columns(2, |cols| {
+            for (col, tab, label) in [(0, Tab::Changes, "Changes"), (1, Tab::History, "History")] {
+                let sel = self.tab == tab;
+                let text = RichText::new(label).strong().color(if sel {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_DIM
+                });
+                let r = cols[col].add_sized(
+                    vec2(cols[col].available_width(), 28.0),
+                    egui::Button::new(text).fill(if sel {
+                        theme::SURFACE_HI
+                    } else {
+                        theme::PANEL
+                    }),
+                );
+                if r.clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+        if self.tab == Tab::History && self.history_stale() {
+            self.load_history();
+        }
+    }
+
+    fn history_panel(&mut self, ui: &mut Ui) {
+        let mut load_more = false;
+        if self.hist.commits.len() >= self.hist.limit && self.hist.limit > 0 {
+            Panel::bottom("history_more")
+                .resizable(false)
+                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(6.0))
+                .show(ui, |ui| {
+                    if ui
+                        .add_sized(
+                            vec2(ui.available_width(), 26.0),
+                            egui::Button::new("Load more commits"),
+                        )
+                        .clicked()
+                    {
+                        load_more = true;
+                    }
+                });
+        }
+        if self.hist.commits.is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                if self.hist.loading {
+                    ui.spinner();
+                } else {
+                    ui.label(RichText::new("No commits yet").color(theme::TEXT_DIM));
+                }
+            });
+            return;
+        }
+        let snap = self.snapshot.as_ref();
+        let head_unpushed = snap.is_some_and(|s| !s.head_pushed && s.state_note.is_none());
+        let row_h = 46.0;
+        let mut clicked = None;
+        let mut copy = None;
+        let mut undo = false;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ScrollArea::vertical()
+            .id_salt("history_list")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, self.hist.commits.len(), |ui, range| {
+                let start = range.start;
+                for (i, c) in self.hist.commits[range].iter().enumerate() {
+                    let idx = start + i;
+                    let selected = self.hist.selected.as_deref() == Some(c.id.as_str());
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                    let painter = ui.painter_at(rect);
+                    if selected {
+                        painter.rect_filled(rect, 3.0, theme::SURFACE_HI);
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                            0.0,
+                            theme::ACCENT,
+                        );
+                    } else if resp.hovered() {
+                        painter.rect_filled(rect, 3.0, theme::SURFACE);
+                    }
+                    painter.line_segment(
+                        [rect.left_bottom(), rect.right_bottom()],
+                        Stroke::new(1.0, theme::BORDER),
+                    );
+                    let x = rect.left() + 12.0;
+                    let max_chars = ((rect.width() - 24.0) / 7.2).max(8.0) as usize;
+                    painter.text(
+                        egui::pos2(x, rect.top() + 15.0),
+                        Align2::LEFT_CENTER,
+                        clip(&c.summary, max_chars),
+                        FontId::proportional(13.5),
+                        theme::TEXT,
+                    );
+                    let mut meta = format!("{} · {}", c.author, relative_time(c.time));
+                    if idx == 0 && head_unpushed {
+                        meta.push_str("  ·  not pushed");
+                    }
+                    painter.text(
+                        egui::pos2(x, rect.top() + 33.0),
+                        Align2::LEFT_CENTER,
+                        clip(&meta, max_chars + 6),
+                        FontId::proportional(11.5),
+                        theme::TEXT_DIM,
+                    );
+                    if resp.clicked() && !selected {
+                        clicked = Some(c.id.clone());
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Copy SHA").clicked() {
+                            copy = Some(c.id.clone());
+                            ui.close();
+                        }
+                        if idx == 0 && head_unpushed && ui.button("Undo commit").clicked() {
+                            undo = true;
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        if let Some(id) = clicked {
+            self.select_commit(id);
+        }
+        if let Some(c) = copy {
+            ui.ctx().copy_text(c);
+        }
+        if undo && let Some(repo) = self.current_repo().map(Path::to_path_buf) {
+            self.start_op(Op::Undo, Job::Undo { repo });
+        }
+        if load_more {
+            self.hist.limit += HISTORY_PAGE;
+            self.load_history();
+        }
+    }
+
+    fn commit_view(&mut self, ui: &mut Ui) {
+        let Some(c) = self
+            .hist
+            .selected
+            .as_ref()
+            .and_then(|id| self.hist.commits.iter().find(|c| &c.id == id))
+            .cloned()
+        else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Select a commit").color(theme::TEXT_DIM));
+            });
+            return;
+        };
+
+        // Header: summary, body, author, date, SHA.
+        ui.label(RichText::new(&c.summary).size(16.0).strong());
+        let body = c.message.split_once('\n').map(|x| x.1.trim()).unwrap_or("");
+        if !body.is_empty() {
+            ui.label(RichText::new(body).color(theme::TEXT_DIM));
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&c.author).strong())
+                .on_hover_text(&c.email);
+            ui.label(RichText::new(format_time(c.time)).color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new(&c.id[..10.min(c.id.len())])
+                    .monospace()
+                    .color(theme::ACCENT),
+            );
+            if ui
+                .small_button("Copy")
+                .on_hover_text("Copy full SHA")
+                .clicked()
+            {
+                ui.ctx().copy_text(c.id.clone());
+            }
+            if c.parents > 1 {
+                ui.label(
+                    RichText::new("merge commit (diff vs first parent)")
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
+            }
+        });
+        ui.separator();
+
+        let mut clicked = None;
+        Panel::left("commit_files")
+            .resizable(true)
+            .default_size(260.0)
+            .size_range(160.0..=500.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(0, 4)),
+            )
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("{} changed file(s)", self.hist.files.len()))
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
+                ScrollArea::vertical()
+                    .id_salt("commit_files_list")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for f in &self.hist.files {
+                            let sel = self.hist.selected_file.as_deref() == Some(f.path.as_str());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(f.kind.letter())
+                                        .monospace()
+                                        .color(kind_color(f.kind)),
+                                );
+                                let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+                                if ui
+                                    .selectable_label(sel, name)
+                                    .on_hover_text(&f.path)
+                                    .clicked()
+                                    && !sel
+                                {
+                                    clicked = Some(f.path.clone());
+                                }
+                            });
+                        }
+                    });
+            });
+        if let Some(f) = clicked {
+            self.select_commit_file(f);
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        ..Default::default()
+                    }),
+            )
+            .show(ui, |ui| {
+                draw_diff(
+                    ui,
+                    "commit_diff",
+                    self.hist.diff.as_ref(),
+                    self.hist.diff_loading,
+                    "Select a file",
+                );
+            });
     }
 }
 
@@ -1071,10 +1621,19 @@ impl eframe::App for GitrustApp {
                         .fill(theme::PANEL)
                         .inner_margin(egui::Margin::symmetric(6, 0)),
                 )
-                .show(ui, |ui| self.changes_panel(ui));
+                .show(ui, |ui| {
+                    self.tab_bar(ui);
+                    match self.tab {
+                        Tab::Changes => self.changes_panel(ui),
+                        Tab::History => self.history_panel(ui),
+                    }
+                });
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::BG).inner_margin(8.0))
-                .show(ui, |ui| self.diff_view(ui));
+                .show(ui, |ui| match self.tab {
+                    Tab::Changes => self.diff_view(ui),
+                    Tab::History => self.commit_view(ui),
+                });
         }
 
         match self.popup {
@@ -1082,7 +1641,8 @@ impl eframe::App for GitrustApp {
             Popup::Branches => self.branch_popup(&ctx),
             Popup::None => {}
         }
-        self.discard_dialog(&ctx);
+        self.confirm_dialog(&ctx);
+        self.clone_dialog(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1184,7 +1744,174 @@ fn toolbar_button(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn relative_time(t: i64) -> String {
+    let d = (now_secs() - t).max(0);
+    match d {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", d / 60),
+        3600..86_400 => format!("{}h ago", d / 3600),
+        86_400..2_592_000 => format!("{}d ago", d / 86_400),
+        2_592_000..31_536_000 => format!("{}mo ago", d / 2_592_000),
+        _ => format!("{}y ago", d / 31_536_000),
+    }
+}
+
+/// "2026-12-20 06:49 UTC" without pulling in a date crate.
+fn format_time(t: i64) -> String {
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
 /// Avoid closing a popup on the same click that opened it from the toolbar.
 fn pointer_below_toolbar(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| p.y > 56.0))
+}
+
+fn draw_diff(ui: &mut Ui, id: &str, diff: Option<&FileDiff>, loading: bool, empty: &str) {
+    let Some(diff) = diff else {
+        ui.centered_and_justified(|ui| {
+            let msg = if loading { "Loading diff…" } else { empty };
+            ui.label(RichText::new(msg).color(theme::TEXT_DIM));
+        });
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&diff.path).monospace().strong());
+        if loading {
+            ui.spinner();
+        }
+    });
+    ui.separator();
+
+    if diff.binary {
+        ui.centered_and_justified(|ui| {
+            ui.label(RichText::new("Binary file changed").color(theme::TEXT_DIM));
+        });
+        return;
+    }
+    if diff.truncated {
+        ui.colored_label(
+            theme::MODIFIED,
+            format!(
+                "Diff truncated to the first {} lines.",
+                git_ops::MAX_DIFF_LINES
+            ),
+        );
+    }
+
+    let font = FontId::monospace(13.0);
+    let char_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
+    let row_h = 18.0;
+    let gutter = 92.0;
+    let content_w = (gutter + diff.max_line_len as f32 * char_w + 24.0).max(ui.available_width());
+
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ScrollArea::both()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, diff.lines.len(), |ui, range| {
+            for line in &diff.lines[range] {
+                let (rect, _) = ui.allocate_exact_size(vec2(content_w, row_h), Sense::hover());
+                let painter = ui.painter();
+                let (bg, fg, sign) = match line.kind {
+                    LineKind::Added => (theme::ADDED_BG, theme::ADDED, "+"),
+                    LineKind::Removed => (theme::REMOVED_BG, theme::REMOVED, "-"),
+                    LineKind::Hunk => (theme::HUNK_BG, theme::RENAMED, ""),
+                    LineKind::Meta => (Color32::TRANSPARENT, theme::TEXT_DIM, ""),
+                    LineKind::Context => (Color32::TRANSPARENT, theme::TEXT, " "),
+                };
+                if bg != Color32::TRANSPARENT {
+                    painter.rect_filled(rect, 0.0, bg);
+                }
+                let y = rect.center().y;
+                let num = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
+                let small = FontId::monospace(11.5);
+                painter.text(
+                    egui::pos2(rect.left() + 36.0, y),
+                    Align2::RIGHT_CENTER,
+                    num(line.old_no),
+                    small.clone(),
+                    theme::TEXT_DIM,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 74.0, y),
+                    Align2::RIGHT_CENTER,
+                    num(line.new_no),
+                    small,
+                    theme::TEXT_DIM,
+                );
+                let text_color = if line.kind == LineKind::Context {
+                    theme::TEXT
+                } else {
+                    fg
+                };
+                painter.text(
+                    egui::pos2(rect.left() + 80.0, y),
+                    Align2::LEFT_CENTER,
+                    sign,
+                    font.clone(),
+                    fg,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + gutter, y),
+                    Align2::LEFT_CENTER,
+                    &line.text,
+                    font.clone(),
+                    text_color,
+                );
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_formatting() {
+        assert_eq!(format_time(0), "1970-01-01 00:00 UTC");
+        assert_eq!(format_time(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(format_time(1_766_213_371), "2025-12-20 06:49 UTC");
+        assert_eq!(relative_time(now_secs() - 5), "just now");
+        assert_eq!(relative_time(now_secs() - 7200), "2h ago");
+    }
+
+    #[test]
+    fn clip_adds_ellipsis() {
+        assert_eq!(clip("hello", 10), "hello");
+        assert_eq!(clip("hello world", 6), "hello…");
+    }
 }

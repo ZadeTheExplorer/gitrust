@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use gitrust_core::clone::{repo_name_from_url, scan_for_repos};
-use gitrust_core::compare::{self, CommitInfo, Comparison};
-use gitrust_core::git_ops::{self, FileDiff, LineKind, Snapshot};
+use gitrust_core::compare::{self, Comparison};
+use gitrust_core::git_ops::{self, CommitInfo, FileDiff, LineKind, Snapshot, repo_name_from_url};
 use gitrust_core::github::{self, GhRepo, TokenSource};
 use gitrust_core::ide;
+use gitrust_core::scan::scan_for_repos;
 use gitrust_core::state::{AppState, NoRepoAction, RepoEntry, normalize};
 use gitrust_core::worker::{Event, Job, Op, Worker};
 use ratatui::crossterm::event::{
@@ -585,7 +585,7 @@ impl App {
             return;
         };
         self.log_gen += 1;
-        self.worker.run(Job::Log {
+        self.worker.run(Job::History {
             generation: self.log_gen,
             repo,
             limit: HISTORY_LIMIT,
@@ -689,7 +689,7 @@ impl App {
                     self.cmp_diff = Some(result);
                 }
             }
-            Event::Log { generation, result } => {
+            Event::History { generation, result } => {
                 if generation == self.log_gen {
                     if let Ok(l) = &result {
                         self.history_sel.clamp(l.len());
@@ -698,6 +698,8 @@ impl App {
                 }
             }
             Event::Progress(p) => self.progress = Some(p),
+            // Desktop-only features (commit inspector, undo) for now.
+            Event::CommitFiles { .. } | Event::CommitDiff { .. } | Event::Undone(_) => {}
             Event::OpDone { op, result } => {
                 self.busy = None;
                 self.progress = None;
@@ -1316,6 +1318,7 @@ impl App {
                 repo,
                 include,
                 message: msg,
+                amend: false,
             },
         );
     }

@@ -57,6 +57,8 @@ Linux needs the usual windowing libs at runtime (`libxkbcommon-x11`, Vulkan or G
 
 The **Windows build** workflow runs only when started by hand: Actions → Windows build → Run workflow, then pick a branch. It produces a portable `gitrust.exe` (and `gitrust-tui.exe` once the TUI is in the tree) as run artifacts. The exe has the C runtime, libgit2 and libssh2 linked in, so it runs on a clean Windows 10/11 machine with nothing to install. Windows SmartScreen will warn on first launch because the exe is unsigned.
 
+Tick **tui_installer** when starting the run to also get `gitrust-tui-setup-<version>.exe`. It installs per user into `%LOCALAPPDATA%\Programs\gitrust-tui` with no admin prompt, adds that folder to your user PATH, and registers an uninstaller. On machines with application control (AppLocker, WDAC, Intune allowlists) neither the installer nor the portable exe gets past policy unless IT approves it.
+
 ## Layout
 
 Cargo workspace:

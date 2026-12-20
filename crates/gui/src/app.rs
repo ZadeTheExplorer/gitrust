@@ -2730,7 +2730,7 @@ fn draw_diff(
     let cb_w = if pick.is_some() { 22.0 } else { 0.0 };
     let gutter = 92.0 + cb_w;
     let mut picked = None;
-    let content_w = (gutter + diff.max_line_len as f32 * char_w + 24.0).max(ui.available_width());
+    let content_w = (gutter + diff.max_line_cols as f32 * char_w + 24.0).max(ui.available_width());
 
     ui.spacing_mut().item_spacing.y = 0.0;
     ScrollArea::both()

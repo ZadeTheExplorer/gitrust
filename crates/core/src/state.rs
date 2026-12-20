@@ -48,6 +48,8 @@ pub struct AppState {
     pub editor: Option<String>,
     /// Where new clones go; `None` = `~/code`.
     pub clone_root: Option<PathBuf>,
+    /// Width in columns of the TUI's file pane; `None` = automatic.
+    pub tui_split: Option<u16>,
 }
 
 /// Drops trailing separators (git2 returns work dirs as `/repo/`) so the

@@ -11,7 +11,7 @@ license-file = "LICENSE"
 [workspace.dependencies]
 gitrust-core = { path = "crates/core" }
 crossbeam-channel = "0.5.17"
-git2 = { version = "0.21", features = ["https", "ssh", "vendored-libgit2"] }
+git2 = { version = "=0.22.0-rc.1", features = ["https", "ssh", "vendored-libgit2"] }
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 

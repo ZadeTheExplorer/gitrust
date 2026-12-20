@@ -188,10 +188,11 @@ pub fn compare_file_diff(
         .map_err(err)?;
     let mut opts = DiffOptions::new();
     opts.pathspec(path)
+        .map_err(err)?
         .disable_pathspec_match(true)
         .context_lines(3);
     if let Some(old) = old_path {
-        opts.pathspec(old);
+        opts.pathspec(old).map_err(err)?;
     }
     let mut diff = repo
         .diff_tree_to_tree(Some(&from), Some(&to), Some(&mut opts))

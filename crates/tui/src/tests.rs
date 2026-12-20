@@ -191,15 +191,7 @@ fn double_click_branch_checks_it_out_and_wheel_scrolls() {
     h.app.open_repo(root.clone());
     h.wait("snapshot", |a| a.snapshot.is_some());
     h.click(|a| *a == Action::SetTab(Tab::Branches));
-    let idx = h
-        .app
-        .snapshot
-        .as_ref()
-        .unwrap()
-        .branches
-        .iter()
-        .position(|b| b.name == "other")
-        .unwrap();
+    let idx = h.app.branch_row_of("other").unwrap();
     h.click(|a| *a == Action::Select(ListId::Branches, idx));
     h.click(|a| *a == Action::Select(ListId::Branches, idx));
     h.wait("checkout", |a| {
@@ -234,6 +226,65 @@ fn double_click_branch_checks_it_out_and_wheel_scrolls() {
     });
     assert_eq!(h.app.history_sel.offset, 3);
     assert_eq!(h.app.history_sel.selected, 0);
+}
+
+#[test]
+fn branch_list_sections_times_and_search() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    let main = git2::Repository::open(&root)
+        .unwrap()
+        .head()
+        .unwrap()
+        .shorthand()
+        .unwrap()
+        .to_string();
+    for name in ["feature/login", "feature/logout", "fix/typo"] {
+        create_branch(&root, name, false).unwrap();
+    }
+    // Visiting a branch puts it in Recent.
+    git_ops::checkout_branch(&root, "feature/login", false).unwrap();
+    git_ops::checkout_branch(&root, &main, false).unwrap();
+
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::Branches));
+    let screen = h.screen();
+    for text in ["RECENT 2", "OTHER BRANCHES 2", "just now"] {
+        assert!(screen.contains(text), "missing {text:?}:\n{screen}");
+    }
+    // The current branch is selected first; Down skips the header rows.
+    assert_eq!(h.app.selected_branch().unwrap().name, main);
+    key(&mut h, KeyCode::Down);
+    assert_eq!(h.app.selected_branch().unwrap().name, "feature/login");
+    key(&mut h, KeyCode::Down);
+    assert!(h.app.selected_branch().unwrap().name.starts_with("f"));
+
+    // Search: "/" focuses the box, typing narrows every section.
+    key(&mut h, KeyCode::Char('/'));
+    h.typ("LOGOUT");
+    let screen = h.screen();
+    assert!(screen.contains("Branches 1 of 4"), "{screen}");
+    assert!(!screen.contains("fix/typo"));
+    assert_eq!(h.app.selected_branch().unwrap().name, "feature/logout");
+    h.typ("zzz");
+    assert!(h.screen().contains("No branch matches"));
+    assert!(h.app.selected_branch().is_none());
+
+    // Esc clears it; clicking the box focuses it again.
+    key(&mut h, KeyCode::Esc);
+    assert!(h.app.branch_filter.value.is_empty());
+    assert!(h.screen().contains("fix/typo"));
+    h.click(|a| *a == Action::FocusBranchFilter);
+    h.typ("typo");
+    key(&mut h, KeyCode::Enter);
+    h.wait("checkout from search", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.head_branch.as_deref() == Some("fix/typo"))
+    });
 }
 
 #[test]
@@ -843,6 +894,38 @@ fn dump_screens() {
     gitrust_core::conflicts::abort_op(&root).unwrap();
 }
 
+/// Branches tab at Windows Terminal's default 120×30, for a repo you pick:
+/// `GITRUST_DUMP_REPO=<repo> cargo test -p gitrust-tui dump_branch_screens -- --ignored`
+#[test]
+#[ignore]
+fn dump_branch_screens() {
+    let Ok(root) = std::env::var("GITRUST_DUMP_REPO") else {
+        return;
+    };
+    let dir = PathBuf::from(
+        std::env::var("GITRUST_DUMP_DIR").unwrap_or_else(|_| "target/screens".into()),
+    );
+    fs::create_dir_all(&dir).unwrap();
+    let mut h = Harness::new(AppState::default());
+    h.term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    h.app.open_repo(PathBuf::from(root));
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::Branches));
+    let shot = |h: &mut Harness, name: &str| {
+        h.draw();
+        fs::write(
+            dir.join(format!("{name}.html")),
+            to_html(h.term.backend().buffer()),
+        )
+        .unwrap();
+    };
+    key(&mut h, KeyCode::Down);
+    shot(&mut h, "branches");
+    key(&mut h, KeyCode::Char('/'));
+    h.typ("auth");
+    shot(&mut h, "branches-search");
+}
+
 #[test]
 fn branch_merge_rebase_rename_and_delete() {
     let tmp = tempfile::tempdir().unwrap();
@@ -866,16 +949,7 @@ fn branch_merge_rebase_rename_and_delete() {
     h.app.open_repo(root.clone());
     h.wait("snapshot", |a| a.snapshot.is_some());
     h.click(|a| *a == Action::SetTab(Tab::Branches));
-    let pos = |h: &Harness, name: &str| {
-        h.app
-            .snapshot
-            .as_ref()
-            .unwrap()
-            .branches
-            .iter()
-            .position(|b| b.name == name)
-            .unwrap()
-    };
+    let pos = |h: &Harness, name: &str| h.app.branch_row_of(name).unwrap();
     let head_parents = || {
         git2::Repository::open(&root)
             .unwrap()

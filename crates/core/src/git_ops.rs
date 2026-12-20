@@ -55,6 +55,13 @@ pub struct BranchInfo {
     pub is_head: bool,
     pub is_remote: bool,
     pub upstream: Option<String>,
+    /// Time of the branch's tip commit, seconds since the Unix epoch.
+    pub commit_time: Option<i64>,
+    /// When the branch was last checked out (HEAD reflog); local only.
+    pub last_checkout: Option<i64>,
+    /// 0 = the most recently checked-out branch, 1 = the one before, …
+    /// Orders Recent even when checkouts share a second.
+    pub checkout_rank: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -276,6 +283,7 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     snap.changes.sort_by(|a, b| a.path.cmp(&b.path));
 
     // --- branches ---------------------------------------------------------
+    let checkouts = crate::branch_list::last_checkouts(&repo);
     for (ty, is_remote) in [(BranchType::Local, false), (BranchType::Remote, true)] {
         let Ok(iter) = repo.branches(Some(ty)) else {
             continue;
@@ -295,11 +303,22 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
                     .ok()
                     .and_then(|u| u.name().ok().map(str::to_string))
             };
+            let commit_time = branch
+                .get()
+                .target()
+                .and_then(|oid| crate::branch_list::commit_time(&repo, oid));
+            let (last_checkout, checkout_rank) = match checkouts.get(&name) {
+                Some(&(t, rank)) if !is_remote => (Some(t), Some(rank)),
+                _ => (None, None),
+            };
             snap.branches.push(BranchInfo {
                 is_head: branch.is_head(),
                 name,
                 is_remote,
                 upstream,
+                commit_time,
+                last_checkout,
+                checkout_rank,
             });
         }
     }
@@ -1531,6 +1550,16 @@ mod tests {
 
         checkout_branch(&root, &main, false).unwrap();
         assert!(!root.join("y.txt").exists());
+
+        // Commit time and last checkout (HEAD reflog) feed the branch list.
+        let snap = snapshot(&root).unwrap();
+        let get = |n: &str| snap.branches.iter().find(|b| b.name == n).unwrap();
+        assert!(get("feature").commit_time.is_some());
+        assert!(get("feature").last_checkout.is_some(), "moved to feature");
+        assert!(get(&main).last_checkout.is_some(), "moved back to main");
+        // Same second, but the reflog order still says main is newer.
+        assert_eq!(get(&main).checkout_rank, Some(0));
+        assert_eq!(get("feature").checkout_rank, Some(1));
         assert!(create_branch(&root, "bad name", false).is_err());
 
         // Dirty change that conflicts with the target branch blocks the switch.

@@ -202,7 +202,7 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
                 if let Ok(branch) = repo.find_branch(&name, BranchType::Local)
                     && let Ok(up) = branch.upstream()
                 {
-                    snap.upstream = up.name().ok().flatten().map(str::to_string);
+                    snap.upstream = up.name().ok().map(str::to_string);
                     if let (Some(l), Some(u)) = (branch.get().target(), up.get().target())
                         && let Ok((a, b)) = repo.graph_ahead_behind(l, u)
                     {
@@ -281,7 +281,7 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
             continue;
         };
         for (branch, _) in iter.flatten() {
-            let Some(name) = branch.name().ok().flatten().map(str::to_string) else {
+            let Some(name) = branch.name().ok().map(str::to_string) else {
                 continue;
             };
             if is_remote && name.ends_with("/HEAD") {
@@ -293,7 +293,7 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
                 branch
                     .upstream()
                     .ok()
-                    .and_then(|u| u.name().ok().flatten().map(str::to_string))
+                    .and_then(|u| u.name().ok().map(str::to_string))
             };
             snap.branches.push(BranchInfo {
                 is_head: branch.is_head(),
@@ -321,6 +321,7 @@ pub(crate) fn workdir_diff<'r>(repo: &'r Repository, file: &str) -> Result<git2:
     };
     let mut opts = DiffOptions::new();
     opts.pathspec(file)
+        .map_err(err)?
         .disable_pathspec_match(true)
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -617,7 +618,7 @@ pub fn discard(repo_path: &Path, paths: &[String]) -> Result<String> {
             .as_ref()
             .is_some_and(|t| t.get_path(Path::new(p)).is_ok());
         if tracked {
-            co.path(p);
+            co.path(p).map_err(err)?;
             any_tracked = true;
         } else {
             // Untracked: delete the file and drop it from the index.
@@ -853,12 +854,11 @@ fn pick_remote(repo: &Repository) -> Result<String> {
         return Ok(s.to_string());
     }
     let remotes = repo.remotes().map_err(err)?;
-    if remotes.iter().flatten().flatten().any(|r| r == "origin") {
+    if remotes.iter().flatten().any(|r| r == "origin") {
         return Ok("origin".into());
     }
     remotes
         .iter()
-        .flatten()
         .flatten()
         .next()
         .map(str::to_string)
@@ -993,7 +993,7 @@ pub fn push(repo_path: &Path, progress: Progress) -> Result<String> {
     // Push to the upstream branch name if one is set, else same name.
     let dest = if has_upstream {
         let up = branch.upstream().map_err(err)?;
-        let full = up.name().ok().flatten().unwrap_or_default().to_string();
+        let full = up.name().ok().unwrap_or_default().to_string();
         full.strip_prefix(&format!("{remote_name}/"))
             .map(str::to_string)
             .unwrap_or_else(|| branch_name.clone())
@@ -1097,7 +1097,7 @@ fn commit_diff<'r>(repo: &'r Repository, id: &str, file: Option<&str>) -> Result
     let mut opts = DiffOptions::new();
     opts.context_lines(3);
     if let Some(f) = file {
-        opts.pathspec(f).disable_pathspec_match(true);
+        opts.pathspec(f).map_err(err)?.disable_pathspec_match(true);
     }
     repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
         .map_err(err)
@@ -1169,6 +1169,30 @@ pub fn undo_last_commit(repo_path: &Path) -> Result<String> {
 // Stash
 // ---------------------------------------------------------------------------
 
+/// True when refs live in reftable (`extensions.refStorage = reftable`, Git
+/// 2.45+, and the default in newer Git). libgit2 2.0 reads and updates refs
+/// there fine, but its reftable backend has no ref locking, so stash drop/pop
+/// fail, and its `ensure_log` check is inverted, so a first stash gets no
+/// reflog entry. Stash goes through the user's `git` for these repos; anyone
+/// with a reftable repo has a Git new enough to handle it.
+fn uses_reftable(repo: &Repository) -> bool {
+    repo.config()
+        .and_then(|c| c.get_string("extensions.refstorage"))
+        .is_ok_and(|v| v.eq_ignore_ascii_case("reftable"))
+}
+
+fn stash_cli(repo_path: &Path, args: &[&str]) -> Result<()> {
+    git_cli(repo_path, args).map(|_| ()).map_err(|e| {
+        if e.contains("No local changes to save") {
+            "No local changes to stash".to_string()
+        } else if e.contains("would be overwritten") || e.contains("already exists, no checkout") {
+            "Restoring would overwrite local changes. Commit or stash them first.".to_string()
+        } else {
+            e
+        }
+    })
+}
+
 pub fn stash_save(repo_path: &Path) -> Result<String> {
     let mut repo = Repository::open(repo_path).map_err(err)?;
     let sig = repo
@@ -1180,6 +1204,21 @@ pub fn stash_save(repo_path: &Path) -> Result<String> {
         .and_then(|h| h.shorthand().ok().map(str::to_string))
         .unwrap_or_else(|| "HEAD".into());
     let msg = format!("gitrust: stash on {branch}");
+    if uses_reftable(&repo) {
+        let before = repo.refname_to_id("refs/stash").ok();
+        stash_cli(
+            repo_path,
+            &["stash", "push", "--include-untracked", "-m", &msg],
+        )?;
+        // `git stash` exits 0 when there is nothing to stash.
+        let after = Repository::open(repo_path)
+            .and_then(|r| r.refname_to_id("refs/stash"))
+            .ok();
+        if after.is_none() || after == before {
+            return Err("No local changes to stash".into());
+        }
+        return Ok("Stashed all changes".into());
+    }
     repo.stash_save(&sig, &msg, Some(git2::StashFlags::INCLUDE_UNTRACKED))
         .map_err(|e| {
             if e.code() == ErrorCode::NotFound {
@@ -1193,6 +1232,11 @@ pub fn stash_save(repo_path: &Path) -> Result<String> {
 
 pub fn stash_pop(repo_path: &Path, index: usize) -> Result<String> {
     let mut repo = Repository::open(repo_path).map_err(err)?;
+    if uses_reftable(&repo) {
+        let entry = format!("stash@{{{index}}}");
+        return stash_cli(repo_path, &["stash", "pop", "--index", &entry])
+            .map(|()| "Restored stashed changes".into());
+    }
     let mut opts = git2::StashApplyOptions::new();
     opts.reinstantiate_index();
     repo.stash_pop(index, Some(&mut opts)).map_err(|e| {
@@ -1207,6 +1251,10 @@ pub fn stash_pop(repo_path: &Path, index: usize) -> Result<String> {
 
 pub fn stash_drop(repo_path: &Path, index: usize) -> Result<String> {
     let mut repo = Repository::open(repo_path).map_err(err)?;
+    if uses_reftable(&repo) {
+        let entry = format!("stash@{{{index}}}");
+        return stash_cli(repo_path, &["stash", "drop", &entry]).map(|()| "Discarded stash".into());
+    }
     repo.stash_drop(index).map_err(err)?;
     Ok("Discarded stash".into())
 }
@@ -1312,6 +1360,87 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, body).unwrap();
+    }
+
+    /// Everyday commit/branch/history/undo on a repo whose refs live in
+    /// reftable (`extensions.refStorage`). libgit2 1.9 refused to open these.
+    fn exercise_reftable(root: &Path) {
+        write(root, "a.txt", "a\n");
+        commit(root, &["a.txt".into()], "first", false).unwrap();
+        create_branch(root, "feature", true).unwrap();
+        write(root, "a.txt", "a\nb\n");
+        commit(root, &["a.txt".into()], "second", false).unwrap();
+        let snap = snapshot(root).unwrap();
+        assert_eq!(snap.head_branch.as_deref(), Some("feature"));
+        assert!(snap.branches.iter().any(|b| b.name == "feature"));
+        assert_eq!(history(root, 10).unwrap().len(), 2);
+        undo_last_commit(root).unwrap();
+        assert_eq!(history(root, 10).unwrap().len(), 1);
+        checkout_branch(root, "master", false)
+            .or_else(|_| checkout_branch(root, "main", false))
+            .unwrap();
+    }
+
+    #[test]
+    fn reftable_repo_opens_and_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = git2::RepositoryInitOptions::new();
+        opts.ref_format(git2::RefFormat::Reftable);
+        let repo = Repository::init_opts(tmp.path(), &opts).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Test").unwrap();
+        cfg.set_str("user.email", "test@example.com").unwrap();
+        assert!(uses_reftable(&repo));
+        drop(repo);
+        let root = discover(tmp.path()).unwrap();
+        exercise_reftable(&root);
+    }
+
+    /// Same, on a repo made by the user's `git` (skipped when it is older
+    /// than 2.45), plus stash, which goes through the CLI for reftable. Ends
+    /// with `git fsck` so we know real git still reads what libgit2 wrote.
+    #[test]
+    fn reftable_repo_from_git_cli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = Command::new("git")
+            .args(["init", "-q", "--ref-format=reftable"])
+            .arg(tmp.path())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipping: git has no reftable support");
+            return;
+        }
+        let root = discover(tmp.path()).unwrap();
+        git_cli(&root, &["config", "user.name", "Test"]).unwrap();
+        git_cli(&root, &["config", "user.email", "test@example.com"]).unwrap();
+        exercise_reftable(&root);
+
+        write(&root, "a.txt", "dirty\n");
+        write(&root, "new.txt", "untracked\n");
+        stash_save(&root).unwrap();
+        assert!(snapshot(&root).unwrap().changes.is_empty());
+        assert_eq!(stash_save(&root).unwrap_err(), "No local changes to stash");
+        write(&root, "a.txt", "dirty again\n");
+        stash_save(&root).unwrap();
+        let snap = snapshot(&root).unwrap();
+        assert_eq!(snap.stashes.len(), 2);
+        assert!(snap.stashes[0].message.contains("gitrust: stash on"));
+        stash_drop(&root, 0).unwrap();
+        stash_pop(&root, 0).unwrap();
+        let snap = snapshot(&root).unwrap();
+        assert!(snap.stashes.is_empty());
+        assert_eq!(snap.changes.len(), 2);
+
+        git_cli(&root, &["fsck", "--strict"]).unwrap();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["for-each-ref", "--format=%(refname)"])
+            .output()
+            .unwrap();
+        let refs = String::from_utf8_lossy(&out.stdout);
+        assert!(refs.contains("refs/heads/feature"), "{refs}");
     }
 
     #[test]

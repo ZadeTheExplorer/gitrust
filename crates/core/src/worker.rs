@@ -9,7 +9,9 @@ use std::thread;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::compare::{self, Comparison};
+use crate::conflicts;
 use crate::git_ops::{self, CommitInfo, FileChange, FileDiff, Snapshot};
+use crate::rebase::{self, RebasePlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -26,6 +28,9 @@ pub enum Op {
     StashPop,
     StashDrop,
     Clone,
+    RewriteCommits,
+    ContinueOp,
+    AbortOp,
 }
 
 impl Op {
@@ -44,6 +49,9 @@ impl Op {
             Op::StashPop => "Restoring stash",
             Op::StashDrop => "Discarding stash",
             Op::Clone => "Cloning",
+            Op::RewriteCommits => "Rewriting commits",
+            Op::ContinueOp => "Continuing",
+            Op::AbortOp => "Aborting",
         }
     }
 
@@ -144,6 +152,23 @@ pub enum Job {
         url: String,
         dest: PathBuf,
     },
+    /// Unpushed commits for the squash / reorder / edit list.
+    LoadRebasePlan {
+        generation: u64,
+        repo: PathBuf,
+    },
+    RewriteCommits {
+        repo: PathBuf,
+        plan: RebasePlan,
+    },
+    /// Continue / abort whatever merge, rebase, cherry-pick or revert
+    /// stopped on conflicts.
+    ContinueOp {
+        repo: PathBuf,
+    },
+    AbortOp {
+        repo: PathBuf,
+    },
 }
 
 pub enum Event {
@@ -184,6 +209,10 @@ pub enum Event {
         result: git_ops::Result<FileDiff>,
     },
     Cloned(git_ops::Result<PathBuf>),
+    RebasePlan {
+        generation: u64,
+        result: git_ops::Result<RebasePlan>,
+    },
 }
 
 pub struct Worker {
@@ -328,6 +357,16 @@ impl Worker {
                     Job::Clone { url, dest } => {
                         send(Event::Cloned(git_ops::clone(&url, &dest, &progress)))
                     }
+                    Job::LoadRebasePlan { generation, repo } => send(Event::RebasePlan {
+                        generation,
+                        result: rebase::load_plan(&repo),
+                    }),
+                    Job::RewriteCommits { repo, plan } => {
+                        progress(format!("Rewriting {} commit(s)…", plan.items.len()));
+                        done(Op::RewriteCommits, rebase::run_plan(&repo, &plan))
+                    }
+                    Job::ContinueOp { repo } => done(Op::ContinueOp, conflicts::continue_op(&repo)),
+                    Job::AbortOp { repo } => done(Op::AbortOp, conflicts::abort_op(&repo)),
                 }
             })
             .expect("spawn worker thread");

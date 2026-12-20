@@ -984,6 +984,7 @@ impl App {
                     self.notify(format!("Not a git repository: {e}"), true);
                 }
             },
+            Event::RebasePlan { .. } => {}
             Event::Cloned(result) => {
                 self.busy = None;
                 self.progress = None;

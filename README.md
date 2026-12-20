@@ -1,6 +1,15 @@
 # gitrust
 
-A fast desktop git client written in Rust. It follows the familiar
+A fast git client written in Rust, in two flavours that share one git core:
+
+- **`gitrust`**: desktop app (egui, GPU-rendered)
+- **`gitrust-tui`**: terminal app you can drive entirely with the mouse (or keyboard)
+
+---
+
+## Desktop app
+
+A fast desktop git client. It follows the familiar
 "changes → commit → sync" workflow of GUI git clients, with a native
 GPU-rendered UI and all git work done off the UI thread.
 
@@ -20,7 +29,7 @@ GPU-rendered UI and all git work done off the UI thread.
 
 - **egui (eframe + wgpu)**: immediate-mode UI rendered on the GPU. No DOM, no JS runtime, single small native binary. Picked over iced (more ceremony for a tool-heavy UI) and Slint (markup + licence considerations).
 - **git2 (libgit2, vendored)**: status, diff, index, commit, branch, fetch, push and merge in-process; no `git` subprocess per refresh. `gix` is faster for some reads but does not yet cover push/merge/index writes.
-- **Background workers**: the UI sends jobs to worker threads and gets results over a channel (`src/worker.rs`). Stale status/diff results are dropped by generation number, so the UI never waits on git.
+- **Background workers**: the UI sends jobs to worker threads and gets results over a channel (`crates/core/src/worker.rs`). Stale status/diff results are dropped by generation number, so the UI never waits on git.
 - **Virtualised lists**: file list and diff use `show_rows`, so 100k-file change sets and 50k-line diffs stay responsive.
 
 Rough numbers on a 4-core container: status of a 40,000-file repo with 2,000 modified files takes ~115 ms (on a worker thread); `git status` takes ~85 ms.
@@ -32,21 +41,55 @@ Fetch/pull/push try, in order: ssh-agent, `~/.ssh/id_ed25519|id_ecdsa|id_rsa`, y
 ## Build
 
 ```sh
-cargo run --release              # or: cargo run --release -- /path/to/repo
-cargo test
+cargo run --release -p gitrust          # desktop app (or: -- /path/to/repo)
+cargo run --release -p gitrust-tui      # terminal app
+cargo test --workspace
 ```
 
 Linux needs the usual windowing libs at runtime (`libxkbcommon-x11`, Vulkan or GL drivers) and OpenSSL headers to build (`libssl-dev`).
 
 ## Layout
 
-| File | Purpose |
+Cargo workspace:
+
+| Path | Purpose |
 | --- | --- |
-| `src/git_ops.rs` | All git operations (git2) + integration tests against temp repos and a local bare remote |
-| `src/worker.rs` | Job/event types and background execution |
-| `src/app.rs` | UI: toolbar, changes sidebar, commit box, diff view, popups |
-| `src/theme.rs` | "Ember" dark theme |
+| `crates/core` (`gitrust-core`) | No UI code. `git_ops.rs` (status, diff, commit, branches, fetch/pull/push), `compare.rs` (branch comparison, log), `clone.rs` (clone, folder import), `ide.rs` (editor launch), `state.rs` (TUI settings file), `github.rs` (token lookup + repo list, `github` feature), `worker.rs` (background jobs) |
+| `crates/gui` (`gitrust`) | Desktop app: `app.rs` UI, `theme.rs` "Ember" theme |
+| `crates/tui` (`gitrust-tui`) | Terminal app: `app.rs` state + input, `ui.rs` rendering + click regions, `tests.rs` end-to-end click tests |
+
+---
+
+## Terminal app (`gitrust-tui`)
+
+![gitrust-tui compare view](docs/tui-compare.png)
+
+```sh
+gitrust-tui            # opens the repo containing the current folder
+gitrust-tui ~/code/x   # or any path inside a repo
+gitrust-tui --repos    # start in the repository browser
+```
+
+**Everything is clickable**: buttons, tabs, list rows, checkboxes. The wheel scrolls lists and diffs, double-click opens/checks out, and every action also has a key (`?` shows them).
+
+- **Open from any folder.** Inside a repo (or any subfolder) it opens that repo. Elsewhere it asks: open your last repo, go to the repo browser, or `git init` here. Tick "Remember my choice" to skip the question next time (change it in Settings).
+- **Repo browser**: your repos, most recently opened first, with a filter. Add an existing repo, **import a whole folder** (finds every repo up to 4 levels deep), **clone by URL** (GitHub, GitLab, anything), or **clone from GitHub** from a filterable list of your repos (HTTPS or SSH).
+- **Changes**: tick which files go into the commit, see the diff, write a summary, commit.
+- **Branches**: check out (double-click), create, or "Compare with current".
+- **Compare**: pick any base and compare ref (branch, remote branch, tag, sha), swap them, and see commits ahead/behind, files changed with `+/−` line counts and a size bar, and the diff of each file. Uses the merge base like a pull request does, so changes that only landed on the base don't show up as removals.
+- **History**: the last 1,000 commits on HEAD.
+- **Open in IDE** (`e`): the selected file (at its first changed line) or the repo. Uses the editor in Settings, else `$GITRUST_EDITOR`, else the first of VS Code, Cursor, Zed, Windsurf, Sublime, IntelliJ/RustRover, Fleet found on `PATH`, else the OS default app. Terminal editors (vim, nvim, helix, nano…) run in place: the TUI suspends and comes back when you quit them.
+
+### Credentials and security
+
+gitrust stores **no passwords or tokens in its own files**.
+
+- **git auth** (clone/fetch/pull/push): ssh-agent, your `~/.ssh` keys, and your git credential helper (e.g. Git Credential Manager, `gh auth setup-git`). If libgit2 can't authenticate, the operation is retried with your `git` CLI, so anything that works in your terminal works here.
+- **GitHub API token** (only used to list your repos for "Clone from GitHub"): taken from `GITHUB_TOKEN`/`GH_TOKEN`, else `gh auth token`, else the **OS keychain** (macOS Keychain, Windows Credential Manager, Secret Service on Linux). You can save or remove a keychain token in Settings.
+- The settings file (`~/.config/gitrust/tui-state.json` on Linux, the platform config dir elsewhere; override with `GITRUST_CONFIG_DIR`) only holds repo paths, the last repo, and preferences.
+
+Why not SQLite for credentials: a token in a local database file is readable by any process running as you and ends up in backups. Encrypting it means storing the key somewhere, which brings you back to the keychain anyway.
 
 ## Not yet
 
-History view, partial (line/hunk) staging, stash, merge-conflict UI, clone from URL, GitHub PR integration.
+Desktop app: history view, clone from URL, branch compare (the core already has these; the TUI uses them). Both: partial (line/hunk) staging, stash, merge-conflict UI, PR/MR creation.

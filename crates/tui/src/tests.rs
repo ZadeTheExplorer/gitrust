@@ -1,0 +1,430 @@
+//! End-to-end tests: real git repos, a virtual terminal, simulated clicks.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gitrust_core::git_ops::{self, commit, create_branch, init};
+use gitrust_core::state::AppState;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+
+use crate::app::{Action, App, ListId, Modal, Screen, Side, Tab};
+use crate::ui;
+
+fn repo(dir: &Path) -> PathBuf {
+    let root = init(dir).unwrap();
+    let r = git2::Repository::open(&root).unwrap();
+    let mut cfg = r.config().unwrap();
+    cfg.set_str("user.name", "T").unwrap();
+    cfg.set_str("user.email", "t@example.com").unwrap();
+    fs::write(root.join("a.txt"), "1\n2\n3\n").unwrap();
+    commit(&root, &["a.txt".into()], "base commit").unwrap();
+    root
+}
+
+struct Harness {
+    app: App,
+    term: Terminal<TestBackend>,
+}
+
+impl Harness {
+    fn new(state: AppState) -> Self {
+        Self {
+            app: App::new(state, None),
+            term: Terminal::new(TestBackend::new(140, 40)).unwrap(),
+        }
+    }
+
+    fn draw(&mut self) {
+        let app = &mut self.app;
+        self.term.draw(|f| ui::draw(f, app)).unwrap();
+    }
+
+    fn screen(&mut self) -> String {
+        self.draw();
+        let buf = self.term.backend().buffer();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    fn wait(&mut self, what: &str, cond: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !cond(&self.app) {
+            self.app.pump();
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.draw();
+    }
+
+    /// Clicks the centre of the topmost region whose action matches.
+    fn click(&mut self, pred: impl Fn(&Action) -> bool) {
+        self.draw();
+        let (r, _) = self
+            .app
+            .hits
+            .iter()
+            .rev()
+            .find(|(_, a)| pred(a))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "no clickable region; hits: {:?}",
+                    self.app.hits.iter().map(|h| &h.1).collect::<Vec<_>>()
+                )
+            });
+        self.app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + r.width / 2,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn typ(&mut self, s: &str) {
+        for c in s.chars() {
+            self.app
+                .on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+}
+
+#[test]
+fn click_through_changes_commit_and_compare() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    let main = git2::Repository::open(&root)
+        .unwrap()
+        .head()
+        .unwrap()
+        .shorthand()
+        .unwrap()
+        .to_string();
+    create_branch(&root, "feature", true).unwrap();
+    fs::write(root.join("a.txt"), "1\nTWO\n3\n").unwrap();
+    fs::write(root.join("b.txt"), "new\n").unwrap();
+
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 2)
+    });
+    h.wait("diff", |a| a.diff.is_some());
+    let s = h.screen();
+    assert!(s.contains("2 of 2 files will be committed"), "{s}");
+    assert!(s.contains("TWO"), "diff should show the edit:\n{s}");
+
+    // Untick b.txt via its checkbox, write a summary, click Commit.
+    let b_idx = h
+        .app
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .changes
+        .iter()
+        .position(|c| c.path == "b.txt")
+        .unwrap();
+    h.click(|a| *a == Action::ToggleFile(b_idx));
+    assert!(h.app.excluded.contains("b.txt"));
+    h.click(|a| *a == Action::FocusCommit);
+    h.typ("feature edit");
+    h.click(|a| *a == Action::Commit);
+    h.wait("commit", |a| {
+        a.busy.is_none() && a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 1)
+    });
+    assert_eq!(h.app.snapshot.as_ref().unwrap().changes[0].path, "b.txt");
+
+    // Compare tab: default base is main, head is the current branch.
+    h.click(|a| *a == Action::SetTab(Tab::Compare));
+    assert_eq!(h.app.tab, Tab::Compare);
+    h.wait("comparison", |a| {
+        matches!(&a.comparison, Some(Ok(_))) && !a.cmp_loading
+    });
+    assert_eq!(h.app.cmp_base.as_deref(), Some(main.as_str()));
+    assert_eq!(h.app.cmp_head.as_deref(), Some("feature"));
+    h.wait("compare diff", |a| a.cmp_diff.is_some());
+    let s = h.screen();
+    assert!(s.contains("↑1 ahead"), "{s}");
+    assert!(s.contains("+1 −1"), "{s}");
+    assert!(s.contains("Files (1)"), "{s}");
+
+    // Commits view lists the feature commit.
+    h.click(|a| matches!(a, Action::SetCompareView(crate::app::CompareView::Commits)));
+    let s = h.screen();
+    assert!(s.contains("feature edit"), "{s}");
+
+    // Swap sides: now 1 behind.
+    h.click(|a| *a == Action::SwapSides);
+    h.wait("swapped", |a| !a.cmp_loading);
+    assert!(h.screen().contains("↓1 behind"));
+
+    // Pick the base through the branch picker by typing a filter.
+    h.click(|a| *a == Action::PickSide(Side::Base));
+    assert!(matches!(h.app.modal, Some(Modal::BranchPicker { .. })));
+    h.typ("feat");
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(h.app.cmp_base.as_deref(), Some("feature"));
+}
+
+#[test]
+fn double_click_branch_checks_it_out_and_wheel_scrolls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    create_branch(&root, "other", false).unwrap();
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::Branches));
+    let idx = h
+        .app
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .branches
+        .iter()
+        .position(|b| b.name == "other")
+        .unwrap();
+    h.click(|a| *a == Action::Select(ListId::Branches, idx));
+    h.click(|a| *a == Action::Select(ListId::Branches, idx));
+    h.wait("checkout", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.head_branch.as_deref() == Some("other"))
+    });
+
+    // Wheel over the history list moves its offset, not the selection.
+    for i in 0..30 {
+        fs::write(root.join("a.txt"), format!("{i}\n")).unwrap();
+        commit(&root, &["a.txt".into()], &format!("c{i}")).unwrap();
+    }
+    h.click(|a| *a == Action::SetTab(Tab::History));
+    h.wait(
+        "log",
+        |a| matches!(&a.history, Some(Ok(l)) if l.len() == 31),
+    );
+    h.draw();
+    let (r, _) = *h
+        .app
+        .scrolls
+        .iter()
+        .find(|(_, id)| *id == crate::app::ScrollId::List(ListId::History))
+        .unwrap();
+    h.app.on_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: r.x + 1,
+        row: r.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(h.app.history_sel.offset, 3);
+    assert_eq!(h.app.history_sel.selected, 0);
+}
+
+#[test]
+fn non_repo_folder_asks_and_remembers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(&tmp.path().join("r"));
+    let plain = tmp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+
+    let mut state = AppState::default();
+    state.touch_repo(&root);
+    let mut h = Harness::new(state);
+    h.app.start_in(&plain, false);
+    assert!(matches!(h.app.modal, Some(Modal::NoRepo { .. })));
+    let s = h.screen();
+    assert!(s.contains("Open last repo: r"), "{s}");
+
+    h.click(|a| *a == Action::ToggleRemember);
+    h.click(|a| *a == Action::NoRepoLast);
+    assert_eq!(h.app.screen, Screen::Repo);
+    assert_eq!(h.app.repo, Some(gitrust_core::state::normalize(&root)));
+    assert_eq!(
+        h.app.state.no_repo_action,
+        gitrust_core::state::NoRepoAction::LastRepo
+    );
+
+    // Next start in a non-repo folder goes straight to the last repo.
+    let mut h2 = Harness::new(h.app.state.clone());
+    h2.app.start_in(&plain, false);
+    assert!(h2.app.modal.is_none());
+    assert_eq!(h2.app.repo, Some(gitrust_core::state::normalize(&root)));
+
+    // A subfolder of a repo opens that repo.
+    fs::create_dir_all(root.join("deep/er")).unwrap();
+    let mut h3 = Harness::new(AppState::default());
+    h3.app.start_in(&root.join("deep/er"), false);
+    assert_eq!(
+        h3.app.repo,
+        git_ops::discover(&root)
+            .ok()
+            .map(|p| gitrust_core::state::normalize(&p))
+    );
+}
+
+#[test]
+fn repo_browser_import_and_clone_by_url() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = repo(&tmp.path().join("projects/alpha"));
+    repo(&tmp.path().join("projects/nested/beta"));
+    let state = AppState {
+        clone_root: Some(tmp.path().join("clones")),
+        ..Default::default()
+    };
+    let mut h = Harness::new(state);
+    h.app.start_in(tmp.path(), true);
+    let s = h.screen();
+    assert!(s.contains("No repositories yet"), "{s}");
+
+    // Import a folder: finds both repos.
+    h.click(|a| *a == Action::ScanFolder);
+    if let Some(Modal::Input { input, .. }) = &mut h.app.modal {
+        input.clear();
+        input.insert_str(tmp.path().join("projects").to_str().unwrap());
+    }
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("scan", |a| a.state.repos.len() == 2);
+
+    // Clone by URL (a local path is a valid git URL).
+    h.click(|a| *a == Action::CloneUrl);
+    h.typ(src.to_str().unwrap());
+    h.click(|a| *a == Action::ModalOk);
+    let Some(Modal::Input { input, .. }) = &h.app.modal else {
+        panic!("expected destination prompt")
+    };
+    assert!(input.value.ends_with("clones/alpha"), "{}", input.value);
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("clone", |a| a.busy.is_none() && a.screen == Screen::Repo);
+    assert!(tmp.path().join("clones/alpha/a.txt").exists());
+    assert_eq!(h.app.state.repos.len(), 3);
+
+    // Back in the browser, filter by name.
+    h.click(|a| *a == Action::GoRepos);
+    h.click(|a| *a == Action::FocusRepoFilter);
+    h.typ("beta");
+    assert_eq!(h.app.filtered_repos().len(), 1);
+    let s = h.screen();
+    assert!(s.contains("beta"), "{s}");
+}
+
+/// Renders the buffer as HTML with colours (for README screenshots).
+fn to_html(buf: &ratatui::buffer::Buffer) -> String {
+    use ratatui::style::Color;
+    let hex = |c: Color, d: &str| match c {
+        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        _ => d.to_string(),
+    };
+    let mut out = String::from(
+        "<html><body style='margin:0;background:#14161b'><pre style='margin:0;padding:8px;\
+         font:14px/1.2 \"DejaVu Sans Mono\",monospace;color:#d8dbe0'>",
+    );
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let c = &buf[(x, y)];
+            let sym = match c.symbol() {
+                "<" => "&lt;",
+                ">" => "&gt;",
+                "&" => "&amp;",
+                s => s,
+            };
+            let bold = if c.modifier.contains(ratatui::style::Modifier::BOLD) {
+                "font-weight:bold;"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "<span style='color:{};background:{};{bold}'>{sym}</span>",
+                hex(c.fg, "#d8dbe0"),
+                hex(c.bg, "#14161b")
+            ));
+        }
+        out.push('\n');
+    }
+    out.push_str("</pre></body></html>");
+    out
+}
+
+/// `GITRUST_DUMP_DIR=/tmp/shots cargo test -p gitrust-tui dump_screens -- --ignored`
+#[test]
+#[ignore]
+fn dump_screens() {
+    let dir = PathBuf::from(
+        std::env::var("GITRUST_DUMP_DIR").unwrap_or_else(|_| "target/screens".into()),
+    );
+    fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(&tmp.path().join("demo-app"));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    let name = \"world\";\n    println!(\"hello {name}\");\n}\n",
+    )
+    .unwrap();
+    commit(&root, &["src/main.rs".into()], "Add main").unwrap();
+    create_branch(&root, "feature/login", true).unwrap();
+    fs::write(root.join("a.txt"), "1\nTWO\n3\nfour\n").unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {\n    let name = std::env::args().nth(1).unwrap_or(\"world\".into());\n    greet(&name);\n}\n\nfn greet(name: &str) {\n    println!(\"hello {name}\");\n}\n").unwrap();
+    fs::write(
+        root.join("src/auth.rs"),
+        "pub fn login(user: &str) -> bool {\n    !user.is_empty()\n}\n",
+    )
+    .unwrap();
+    commit(
+        &root,
+        &["a.txt".into(), "src/main.rs".into(), "src/auth.rs".into()],
+        "Add login flow",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth.rs"),
+        "pub fn login(user: &str) -> bool {\n    // TODO: real check\n    !user.is_empty()\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("notes.md"), "# notes\n").unwrap();
+    let mut state = AppState::default();
+    state.touch_repo(&root);
+    let mut h = Harness::new(state);
+    h.app.open_repo(root.clone());
+    h.wait("snap", |a| a.snapshot.is_some() && a.diff.is_some());
+    let mut shot = |h: &mut Harness, name: &str| {
+        h.draw();
+        fs::write(
+            dir.join(format!("{name}.html")),
+            to_html(h.term.backend().buffer()),
+        )
+        .unwrap();
+    };
+    shot(&mut h, "changes");
+    h.click(|a| *a == Action::SetTab(Tab::Compare));
+    h.wait("cmp", |a| a.cmp_diff.is_some());
+    let i = match &h.app.comparison {
+        Some(Ok(c)) => c
+            .files
+            .iter()
+            .position(|f| f.path == "src/main.rs")
+            .unwrap(),
+        _ => 0,
+    };
+    h.click(|a| *a == Action::Select(ListId::CompareFiles, i));
+    h.wait(
+        "cmp diff",
+        |a| matches!(&a.cmp_diff, Some(Ok(d)) if d.path == "src/main.rs"),
+    );
+    shot(&mut h, "compare");
+    h.click(|a| *a == Action::GoRepos);
+    shot(&mut h, "repos");
+}

@@ -1,0 +1,17 @@
+[package]
+name = "gitrust-tui"
+description = "gitrust terminal UI with full mouse support"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gitrust-tui"
+path = "src/main.rs"
+
+[dependencies]
+gitrust-core = { workspace = true, features = ["github"] }
+ratatui = "0.30"
+
+[dev-dependencies]
+tempfile.workspace = true
+git2.workspace = true

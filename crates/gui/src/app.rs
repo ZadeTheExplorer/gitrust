@@ -8,9 +8,9 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::git_ops::{ChangeKind, FileDiff, LineKind, Snapshot};
 use crate::theme;
-use crate::worker::{Event, Job, Op, Worker};
+use gitrust_core::git_ops::{ChangeKind, FileDiff, LineKind, Snapshot};
+use gitrust_core::worker::{Event, Job, Op, Worker};
 
 const STORAGE_KEY: &str = "gitrust-state";
 const AUTO_REFRESH: Duration = Duration::from_secs(10);
@@ -76,7 +76,10 @@ impl GitrustApp {
             .unwrap_or_default();
         let mut app = Self {
             persisted,
-            worker: Worker::new(cc.egui_ctx.clone()),
+            worker: {
+                let ctx = cc.egui_ctx.clone();
+                Worker::new(move || ctx.request_repaint())
+            },
             snapshot: None,
             snap_gen: 0,
             snap_inflight: false,
@@ -265,6 +268,8 @@ impl GitrustApp {
                     Ok(path) => self.add_repo(path),
                     Err(e) => self.notify(format!("Not a git repository: {e}"), true),
                 },
+                // Compare / log / clone are only requested by the TUI so far.
+                _ => {}
             }
         }
     }
@@ -813,7 +818,7 @@ impl GitrustApp {
                 theme::MODIFIED,
                 format!(
                     "Diff truncated to the first {} lines.",
-                    crate::git_ops::MAX_DIFF_LINES
+                    gitrust_core::git_ops::MAX_DIFF_LINES
                 ),
             );
         }

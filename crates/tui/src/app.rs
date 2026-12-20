@@ -1,0 +1,1801 @@
+//! TUI state and behaviour. Rendering lives in `ui.rs`; this file reacts to
+//! keys, mouse clicks (via hit regions recorded during rendering), worker
+//! results and background tasks.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use gitrust_core::clone::{repo_name_from_url, scan_for_repos};
+use gitrust_core::compare::{self, CommitInfo, Comparison};
+use gitrust_core::git_ops::{self, FileDiff, LineKind, Snapshot};
+use gitrust_core::github::{self, GhRepo, TokenSource};
+use gitrust_core::ide;
+use gitrust_core::state::{AppState, NoRepoAction, RepoEntry, normalize};
+use gitrust_core::worker::{Event, Job, Op, Worker};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
+
+use crate::input::TextInput;
+
+/// Re-snapshot the work tree this often while idle.
+const AUTO_REFRESH: Duration = Duration::from_secs(4);
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+const STATUS_TTL: Duration = Duration::from_secs(8);
+const HISTORY_LIMIT: usize = 1_000;
+const WHEEL_STEP: isize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Repos,
+    Repo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Changes,
+    Branches,
+    Compare,
+    History,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Changes, Tab::Branches, Tab::Compare, Tab::History];
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Changes => "Changes",
+            Tab::Branches => "Branches",
+            Tab::Compare => "Compare",
+            Tab::History => "History",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ListId {
+    Repos,
+    Files,
+    Branches,
+    CompareFiles,
+    Ahead,
+    Behind,
+    History,
+    Modal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollId {
+    List(ListId),
+    Diff,
+    CompareDiff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Base,
+    Head,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareView {
+    Files,
+    Commits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    None,
+    Commit,
+    RepoFilter,
+}
+
+/// Everything clickable. Rendering records `(Rect, Action)` pairs and a
+/// click runs the topmost action under the pointer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Quit,
+    Help,
+    GoRepos,
+    BackToRepo,
+    SetTab(Tab),
+    Refresh,
+    Fetch,
+    Pull,
+    Push,
+    OpenIdeRepo,
+    OpenIdeSelected,
+    Select(ListId, usize),
+    Activate(ListId, usize),
+    ToggleFile(usize),
+    ToggleAll,
+    FocusCommit,
+    FocusRepoFilter,
+    Commit,
+    // Repo browser
+    OpenSelectedRepo,
+    AddRepo,
+    ScanFolder,
+    CloneUrl,
+    CloneGithub,
+    RemoveRepo,
+    Settings,
+    // Branches
+    NewBranch,
+    CheckoutSelected,
+    CompareSelected,
+    // Compare
+    PickSide(Side),
+    SwapSides,
+    SetCompareView(CompareView),
+    // Modals
+    ModalOk,
+    ModalCancel,
+    ToggleRemember,
+    NoRepoLast,
+    NoRepoBrowser,
+    NoRepoInit,
+    GhToggleProtocol,
+    GhEnterToken,
+    ChooseNoRepo(NoRepoAction),
+    EditEditor,
+    AutoEditor,
+    EditCloneRoot,
+    DeleteToken,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    AddRepo,
+    ScanFolder,
+    CloneUrl,
+    CloneDest { url: String },
+    NewBranch,
+    Editor,
+    CloneRoot,
+    GithubToken,
+}
+
+impl InputKind {
+    pub fn masked(&self) -> bool {
+        matches!(self, InputKind::GithubToken)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum GhState {
+    Loading,
+    NoToken,
+    Error(String),
+    Loaded {
+        repos: Vec<GhRepo>,
+        source: TokenSource,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum Modal {
+    Input {
+        kind: InputKind,
+        title: String,
+        hint: String,
+        input: TextInput,
+    },
+    NoRepo {
+        cwd: PathBuf,
+        last: Option<PathBuf>,
+        remember: bool,
+    },
+    Github {
+        filter: TextInput,
+        state: GhState,
+        ssh: bool,
+    },
+    BranchPicker {
+        side: Side,
+        filter: TextInput,
+    },
+    Settings {
+        token: Option<Option<TokenSource>>,
+    },
+    Help,
+}
+
+/// List selection plus scroll offset. `follow` asks the renderer to scroll
+/// the selection into view (set on keyboard/click selection, not on wheel).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sel {
+    pub selected: usize,
+    pub offset: usize,
+    pub follow: bool,
+}
+
+impl Sel {
+    pub fn set(&mut self, i: usize) {
+        self.selected = i;
+        self.follow = true;
+    }
+    pub fn clamp(&mut self, len: usize) {
+        if len == 0 {
+            self.selected = 0;
+            self.offset = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+            self.follow = true;
+        }
+    }
+    pub fn step(&mut self, delta: isize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let i = (self.selected as isize + delta).clamp(0, len as isize - 1);
+        self.set(i as usize);
+    }
+}
+
+enum Bg {
+    Github(Result<(Vec<GhRepo>, TokenSource), Option<String>>),
+    Scanned(PathBuf, Vec<PathBuf>),
+    TokenSaved(Result<(), String>),
+    TokenStatus(Option<TokenSource>),
+}
+
+pub struct App {
+    pub state: AppState,
+    state_path: Option<PathBuf>,
+    pub screen: Screen,
+    pub tab: Tab,
+    pub modal: Option<Modal>,
+    pub modal_sel: Sel,
+    pub focus: Focus,
+    pub quit: bool,
+
+    // Repo browser
+    pub repos_sel: Sel,
+    pub repo_filter: TextInput,
+
+    // Open repository
+    pub repo: Option<PathBuf>,
+    worker: Worker,
+    pub snapshot: Option<Snapshot>,
+    pub snapshot_error: Option<String>,
+    snap_gen: u64,
+    snap_inflight: bool,
+    last_refresh: Instant,
+    pub excluded: HashSet<String>,
+    pub files_sel: Sel,
+    pub diff: Option<Result<FileDiff, String>>,
+    diff_gen: u64,
+    diff_for: Option<String>,
+    pub diff_scroll: usize,
+    pub commit_msg: TextInput,
+    pub branches_sel: Sel,
+
+    // Compare
+    pub cmp_base: Option<String>,
+    pub cmp_head: Option<String>,
+    pub comparison: Option<Result<Comparison, String>>,
+    pub cmp_loading: bool,
+    cmp_gen: u64,
+    pub cmp_view: CompareView,
+    pub cmp_files_sel: Sel,
+    pub ahead_sel: Sel,
+    pub behind_sel: Sel,
+    pub cmp_diff: Option<Result<FileDiff, String>>,
+    cmp_diff_gen: u64,
+    cmp_diff_for: Option<String>,
+    pub cmp_diff_scroll: usize,
+
+    // History
+    pub history: Option<Result<Vec<CommitInfo>, String>>,
+    log_gen: u64,
+    pub history_sel: Sel,
+
+    pub busy: Option<Op>,
+    pub progress: Option<String>,
+    pub status: Option<(String, bool, Instant)>,
+    /// Set by `NoRepoInit`/clone so the repo opens once the worker is done.
+    open_after_add: bool,
+
+    // Mouse
+    pub hits: Vec<(Rect, Action)>,
+    pub scrolls: Vec<(Rect, ScrollId)>,
+    pub hover: Option<Position>,
+    last_click: Option<(Action, Instant)>,
+    /// Rows the diff view showed last frame (for page up/down).
+    pub diff_height: usize,
+
+    /// A terminal editor (vim, helix…) to run with the TUI suspended.
+    pub pending_launch: Option<ide::Launch>,
+
+    bg_tx: Sender<Bg>,
+    bg_rx: Receiver<Bg>,
+}
+
+pub fn expand_tilde(s: &str) -> PathBuf {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("~")
+        && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+        && let Some(home) = git_ops::home_dir()
+    {
+        return home.join(rest.trim_start_matches(['/', '\\']));
+    }
+    PathBuf::from(s)
+}
+
+pub fn display_path(p: &Path) -> String {
+    if let Some(home) = git_ops::home_dir()
+        && let Ok(rest) = p.strip_prefix(&home)
+    {
+        return format!("~/{}", rest.display());
+    }
+    p.display().to_string()
+}
+
+impl App {
+    pub fn new(state: AppState, state_path: Option<PathBuf>) -> Self {
+        let (bg_tx, bg_rx) = channel();
+        Self {
+            state,
+            state_path,
+            screen: Screen::Repos,
+            tab: Tab::Changes,
+            modal: None,
+            modal_sel: Sel::default(),
+            focus: Focus::None,
+            quit: false,
+            repos_sel: Sel::default(),
+            repo_filter: TextInput::default(),
+            repo: None,
+            worker: Worker::new(|| {}),
+            snapshot: None,
+            snapshot_error: None,
+            snap_gen: 0,
+            snap_inflight: false,
+            last_refresh: Instant::now(),
+            excluded: HashSet::new(),
+            files_sel: Sel::default(),
+            diff: None,
+            diff_gen: 0,
+            diff_for: None,
+            diff_scroll: 0,
+            commit_msg: TextInput::default(),
+            branches_sel: Sel::default(),
+            cmp_base: None,
+            cmp_head: None,
+            comparison: None,
+            cmp_loading: false,
+            cmp_gen: 0,
+            cmp_view: CompareView::Files,
+            cmp_files_sel: Sel::default(),
+            ahead_sel: Sel::default(),
+            behind_sel: Sel::default(),
+            cmp_diff: None,
+            cmp_diff_gen: 0,
+            cmp_diff_for: None,
+            cmp_diff_scroll: 0,
+            history: None,
+            log_gen: 0,
+            history_sel: Sel::default(),
+            busy: None,
+            progress: None,
+            status: None,
+            open_after_add: false,
+            hits: Vec::new(),
+            scrolls: Vec::new(),
+            hover: None,
+            last_click: None,
+            diff_height: 20,
+            pending_launch: None,
+            bg_tx,
+            bg_rx,
+        }
+    }
+
+    // ------------------------------------------------------------- startup
+
+    /// Opens `target` if it is inside a repository; otherwise applies the
+    /// user's "not a repo" preference (ask, repo browser, or last repo).
+    pub fn start_in(&mut self, target: &Path, force_browser: bool) {
+        if force_browser {
+            self.screen = Screen::Repos;
+            return;
+        }
+        if let Ok(root) = git_ops::discover(target) {
+            self.open_repo(root);
+            return;
+        }
+        let last = self.state.last_existing_repo();
+        match (self.state.no_repo_action, last) {
+            (NoRepoAction::LastRepo, Some(last)) => {
+                self.open_repo(last);
+                self.notify(
+                    format!(
+                        "{} is not a repository; opened your last repo",
+                        display_path(target)
+                    ),
+                    false,
+                );
+            }
+            (NoRepoAction::Browser, _) | (NoRepoAction::LastRepo, None) => {
+                self.screen = Screen::Repos;
+            }
+            (NoRepoAction::Ask, last) => {
+                self.screen = Screen::Repos;
+                self.modal = Some(Modal::NoRepo {
+                    cwd: target.to_path_buf(),
+                    last,
+                    remember: false,
+                });
+            }
+        }
+    }
+
+    pub fn save_state(&mut self) {
+        if let Some(p) = &self.state_path
+            && let Err(e) = self.state.save(p)
+        {
+            self.notify(format!("Could not save settings: {e}"), true);
+        }
+    }
+
+    pub fn notify(&mut self, msg: impl Into<String>, error: bool) {
+        self.status = Some((msg.into(), error, Instant::now()));
+    }
+
+    // ----------------------------------------------------------- repo open
+
+    pub fn open_repo(&mut self, path: PathBuf) {
+        let root = normalize(&git_ops::discover(&path).unwrap_or(path));
+        self.state.touch_repo(&root);
+        self.save_state();
+        self.repo = Some(root.clone());
+        self.screen = Screen::Repo;
+        self.tab = Tab::Changes;
+        self.focus = Focus::None;
+        self.snapshot = None;
+        self.snapshot_error = None;
+        self.excluded.clear();
+        self.files_sel = Sel::default();
+        self.diff = None;
+        self.diff_for = None;
+        self.branches_sel = Sel::default();
+        self.cmp_base = compare::default_base(&root);
+        self.cmp_head = None;
+        self.comparison = None;
+        self.cmp_diff = None;
+        self.cmp_diff_for = None;
+        self.history = None;
+        self.commit_msg.clear();
+        self.snap_inflight = false;
+        self.refresh_snapshot();
+    }
+
+    fn refresh_snapshot(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        if self.snap_inflight {
+            return;
+        }
+        self.snap_gen += 1;
+        self.snap_inflight = true;
+        self.last_refresh = Instant::now();
+        self.worker.run(Job::Snapshot {
+            generation: self.snap_gen,
+            repo,
+        });
+    }
+
+    /// Full refresh: snapshot plus whatever the current tab shows.
+    pub fn refresh(&mut self) {
+        self.refresh_snapshot();
+        match self.tab {
+            Tab::Compare => self.request_compare(),
+            Tab::History => self.request_log(),
+            _ => {}
+        }
+    }
+
+    pub fn selected_file(&self) -> Option<&git_ops::FileChange> {
+        self.snapshot.as_ref()?.changes.get(self.files_sel.selected)
+    }
+
+    fn request_diff(&mut self, force: bool) {
+        let (Some(repo), Some(file)) = (
+            self.repo.clone(),
+            self.selected_file().map(|f| f.path.clone()),
+        ) else {
+            self.diff = None;
+            self.diff_for = None;
+            return;
+        };
+        if !force && self.diff_for.as_deref() == Some(file.as_str()) {
+            return;
+        }
+        if self.diff_for.as_deref() != Some(file.as_str()) {
+            self.diff_scroll = 0;
+        }
+        self.diff_for = Some(file.clone());
+        self.diff_gen += 1;
+        self.worker.run(Job::Diff {
+            generation: self.diff_gen,
+            repo,
+            file,
+        });
+    }
+
+    pub fn request_compare(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let (Some(base), Some(head)) = (self.cmp_base.clone(), self.cmp_head.clone()) else {
+            return;
+        };
+        self.cmp_gen += 1;
+        self.cmp_loading = true;
+        self.worker.run(Job::Compare {
+            generation: self.cmp_gen,
+            repo,
+            base,
+            head,
+        });
+    }
+
+    fn selected_compare_file(&self) -> Option<&compare::FileStat> {
+        match &self.comparison {
+            Some(Ok(c)) => c.files.get(self.cmp_files_sel.selected),
+            _ => None,
+        }
+    }
+
+    fn request_compare_diff(&mut self, force: bool) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let Some(f) = self.selected_compare_file().cloned() else {
+            self.cmp_diff = None;
+            self.cmp_diff_for = None;
+            return;
+        };
+        let (Some(base), Some(head)) = (self.cmp_base.clone(), self.cmp_head.clone()) else {
+            return;
+        };
+        let key = format!("{base}\0{head}\0{}", f.path);
+        if !force && self.cmp_diff_for.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.cmp_diff_scroll = 0;
+        self.cmp_diff_for = Some(key);
+        self.cmp_diff_gen += 1;
+        self.worker.run(Job::CompareDiff {
+            generation: self.cmp_diff_gen,
+            repo,
+            base,
+            head,
+            path: f.path,
+            old_path: f.old_path,
+        });
+    }
+
+    fn request_log(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        self.log_gen += 1;
+        self.worker.run(Job::Log {
+            generation: self.log_gen,
+            repo,
+            limit: HISTORY_LIMIT,
+        });
+    }
+
+    fn run_op(&mut self, op: Op, job: Job) {
+        if let Some(b) = self.busy {
+            self.notify(format!("Busy: {}…", b.label()), true);
+            return;
+        }
+        self.busy = Some(op);
+        self.progress = Some(format!("{}…", op.label()));
+        self.worker.run(job);
+    }
+
+    // ------------------------------------------------------------- events
+
+    /// Drains worker and background results. Returns true if anything changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.worker.rx.try_recv() {
+            self.on_worker(ev);
+            changed = true;
+        }
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            self.on_bg(ev);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Periodic work. Returns true if a redraw is needed.
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((_, _, t)) = &self.status
+            && t.elapsed() > STATUS_TTL
+            && self.busy.is_none()
+        {
+            self.status = None;
+            changed = true;
+        }
+        if self.screen == Screen::Repo
+            && self.busy.is_none()
+            && self.last_refresh.elapsed() > AUTO_REFRESH
+        {
+            self.refresh_snapshot();
+        }
+        changed
+    }
+
+    fn on_worker(&mut self, ev: Event) {
+        match ev {
+            Event::Snapshot { generation, result } => {
+                if generation != self.snap_gen {
+                    return;
+                }
+                self.snap_inflight = false;
+                match result {
+                    Ok(snap) => {
+                        let paths: HashSet<&str> =
+                            snap.changes.iter().map(|c| c.path.as_str()).collect();
+                        self.excluded.retain(|p| paths.contains(p.as_str()));
+                        self.files_sel.clamp(snap.changes.len());
+                        self.branches_sel.clamp(snap.branches.len());
+                        let head_changed = self.cmp_head.is_none();
+                        if head_changed {
+                            self.cmp_head =
+                                Some(snap.head_branch.clone().unwrap_or_else(|| "HEAD".into()));
+                        }
+                        self.snapshot = Some(snap);
+                        self.snapshot_error = None;
+                        self.request_diff(true);
+                        if head_changed && self.tab == Tab::Compare {
+                            self.request_compare();
+                        }
+                    }
+                    Err(e) => self.snapshot_error = Some(e),
+                }
+            }
+            Event::Diff { generation, result } => {
+                if generation == self.diff_gen {
+                    self.diff = Some(result);
+                }
+            }
+            Event::Compare { generation, result } => {
+                if generation != self.cmp_gen {
+                    return;
+                }
+                self.cmp_loading = false;
+                if let Ok(c) = &result {
+                    self.cmp_files_sel.clamp(c.files.len());
+                    self.ahead_sel.clamp(c.ahead.len());
+                    self.behind_sel.clamp(c.behind.len());
+                }
+                self.comparison = Some(result);
+                self.request_compare_diff(true);
+            }
+            Event::CompareDiff { generation, result } => {
+                if generation == self.cmp_diff_gen {
+                    self.cmp_diff = Some(result);
+                }
+            }
+            Event::Log { generation, result } => {
+                if generation == self.log_gen {
+                    if let Ok(l) = &result {
+                        self.history_sel.clamp(l.len());
+                    }
+                    self.history = Some(result);
+                }
+            }
+            Event::Progress(p) => self.progress = Some(p),
+            Event::OpDone { op, result } => {
+                self.busy = None;
+                self.progress = None;
+                match result {
+                    Ok(msg) => {
+                        if op == Op::Commit {
+                            self.commit_msg.clear();
+                            self.focus = Focus::None;
+                        }
+                        if op == Op::Checkout || op == Op::CreateBranch {
+                            self.cmp_head = None; // follow the new HEAD
+                        }
+                        self.notify(msg, false);
+                    }
+                    Err(e) => self.notify(format!("{} failed: {e}", op.label()), true),
+                }
+                self.snap_inflight = false;
+                self.refresh();
+            }
+            Event::RepoAdded(result) => match result.map(|r| normalize(&r)) {
+                Ok(root) => {
+                    if std::mem::take(&mut self.open_after_add) {
+                        self.open_repo(root);
+                    } else {
+                        let new = self.state.add_repo(&root);
+                        self.save_state();
+                        self.select_repo_path(&root);
+                        self.notify(
+                            if new {
+                                format!("Added {}", display_path(&root))
+                            } else {
+                                format!("{} is already in the list", display_path(&root))
+                            },
+                            false,
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.open_after_add = false;
+                    self.notify(format!("Not a git repository: {e}"), true);
+                }
+            },
+            Event::Cloned(result) => {
+                self.busy = None;
+                self.progress = None;
+                match result {
+                    Ok(root) => {
+                        self.notify(format!("Cloned into {}", display_path(&root)), false);
+                        self.open_repo(root);
+                    }
+                    Err(e) => self.notify(format!("Clone failed: {e}"), true),
+                }
+            }
+        }
+    }
+
+    fn on_bg(&mut self, ev: Bg) {
+        match ev {
+            Bg::Github(result) => {
+                if let Some(Modal::Github { state, .. }) = &mut self.modal {
+                    *state = match result {
+                        Ok((repos, source)) => GhState::Loaded { repos, source },
+                        Err(None) => GhState::NoToken,
+                        Err(Some(e)) => GhState::Error(e),
+                    };
+                    self.modal_sel = Sel::default();
+                }
+            }
+            Bg::Scanned(root, found) => {
+                self.busy = None;
+                self.progress = None;
+                let new = found.iter().filter(|p| self.state.add_repo(p)).count();
+                self.save_state();
+                self.notify(
+                    format!(
+                        "Found {} repositories under {} ({new} new)",
+                        found.len(),
+                        display_path(&root)
+                    ),
+                    false,
+                );
+            }
+            Bg::TokenSaved(result) => match result {
+                Ok(()) => {
+                    self.notify("Token saved to the OS keychain", false);
+                    self.open_github();
+                }
+                Err(e) => self.notify(e, true),
+            },
+            Bg::TokenStatus(src) => {
+                if let Some(Modal::Settings { token }) = &mut self.modal {
+                    *token = Some(src);
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------------------- repo browser
+
+    pub fn filtered_repos(&self) -> Vec<RepoEntry> {
+        let q = self.repo_filter.value.to_lowercase();
+        self.state
+            .sorted_repos()
+            .into_iter()
+            .filter(|r| {
+                q.is_empty()
+                    || r.name().to_lowercase().contains(&q)
+                    || r.path.to_string_lossy().to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    fn select_repo_path(&mut self, p: &Path) {
+        if let Some(i) = self.filtered_repos().iter().position(|r| r.path == p) {
+            self.repos_sel.set(i);
+        }
+    }
+
+    fn selected_repo(&self) -> Option<RepoEntry> {
+        self.filtered_repos().get(self.repos_sel.selected).cloned()
+    }
+
+    fn open_input(&mut self, kind: InputKind, title: &str, hint: &str, value: String) {
+        self.modal = Some(Modal::Input {
+            kind,
+            title: title.into(),
+            hint: hint.into(),
+            input: TextInput::new(value),
+        });
+    }
+
+    pub fn open_github(&mut self) {
+        self.modal = Some(Modal::Github {
+            filter: TextInput::default(),
+            state: GhState::Loading,
+            ssh: false,
+        });
+        self.modal_sel = Sel::default();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let r = match github::resolve_token() {
+                None => Err(None),
+                Some((tok, src)) => github::list_repos(&tok).map(|v| (v, src)).map_err(Some),
+            };
+            let _ = tx.send(Bg::Github(r));
+        });
+    }
+
+    pub fn filtered_gh(&self) -> Vec<GhRepo> {
+        let Some(Modal::Github {
+            filter,
+            state: GhState::Loaded { repos, .. },
+            ..
+        }) = &self.modal
+        else {
+            return Vec::new();
+        };
+        let q = filter.value.to_lowercase();
+        repos
+            .iter()
+            .filter(|r| q.is_empty() || r.full_name.to_lowercase().contains(&q))
+            .cloned()
+            .collect()
+    }
+
+    fn clone_into(&mut self, url: String, dest: PathBuf) {
+        if dest.join(".git").exists() {
+            self.modal = None;
+            self.notify(
+                format!("{} already exists; opening it", display_path(&dest)),
+                false,
+            );
+            self.open_repo(dest);
+            return;
+        }
+        self.modal = None;
+        self.run_op(Op::Clone, Job::Clone { url, dest });
+    }
+
+    fn clone_selected_gh(&mut self) {
+        let ssh = matches!(self.modal, Some(Modal::Github { ssh: true, .. }));
+        let Some(r) = self.filtered_gh().get(self.modal_sel.selected).cloned() else {
+            return;
+        };
+        let url = if ssh { r.ssh_url } else { r.clone_url };
+        let name = r
+            .full_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&r.full_name)
+            .to_string();
+        let dest = self.state.clone_root().join(name);
+        self.clone_into(url, dest);
+    }
+
+    fn open_settings(&mut self) {
+        self.modal = Some(Modal::Settings { token: None });
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Bg::TokenStatus(github::resolve_token().map(|(_, s)| s)));
+        });
+    }
+
+    // ------------------------------------------------------------ branches
+
+    pub fn branch_names(&self) -> Vec<String> {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.branches.iter().map(|b| b.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn filtered_branches(&self) -> Vec<String> {
+        let Some(Modal::BranchPicker { filter, .. }) = &self.modal else {
+            return Vec::new();
+        };
+        let q = filter.value.to_lowercase();
+        self.branch_names()
+            .into_iter()
+            .filter(|b| q.is_empty() || b.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn checkout_selected(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let Some(b) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.branches.get(self.branches_sel.selected))
+            .cloned()
+        else {
+            return;
+        };
+        if b.is_head {
+            self.notify(format!("Already on {}", b.name), false);
+            return;
+        }
+        self.run_op(
+            Op::Checkout,
+            Job::Checkout {
+                repo,
+                name: b.name,
+                is_remote: b.is_remote,
+            },
+        );
+    }
+
+    fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.focus = Focus::None;
+        match tab {
+            Tab::Compare if self.comparison.is_none() => self.request_compare(),
+            Tab::History => self.request_log(),
+            _ => {}
+        }
+    }
+
+    // ----------------------------------------------------------------- IDE
+
+    fn open_in_editor(&mut self, target: PathBuf, line: Option<u32>) {
+        let launch = ide::plan(self.state.editor.as_deref(), &target, line);
+        if launch.in_terminal {
+            self.pending_launch = Some(launch);
+        } else {
+            match ide::spawn_detached(launch) {
+                Ok(m) => self.notify(m, false),
+                Err(e) => self.notify(e, true),
+            }
+        }
+    }
+
+    fn open_ide_selected(&mut self) {
+        if self.screen == Screen::Repos {
+            if let Some(r) = self.selected_repo() {
+                self.open_in_editor(r.path, None);
+            }
+            return;
+        }
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        match self.tab {
+            Tab::Changes => {
+                if let Some(f) = self.selected_file().map(|f| f.path.clone()) {
+                    let line = match &self.diff {
+                        Some(Ok(d)) => d
+                            .lines
+                            .iter()
+                            .find(|l| matches!(l.kind, LineKind::Added | LineKind::Removed))
+                            .and_then(|l| l.new_no.or(l.old_no)),
+                        _ => None,
+                    };
+                    let p = repo.join(&f);
+                    if p.exists() {
+                        return self.open_in_editor(p, line);
+                    }
+                }
+            }
+            Tab::Compare => {
+                if let Some(f) = self.selected_compare_file().map(|f| f.path.clone()) {
+                    let p = repo.join(&f);
+                    if p.exists() {
+                        return self.open_in_editor(p, None);
+                    }
+                    self.notify(format!("{f} does not exist in the working tree"), true);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.open_in_editor(repo, None);
+    }
+
+    // ------------------------------------------------------------- actions
+
+    pub fn do_action(&mut self, action: Action) {
+        match action {
+            Action::Quit => self.quit = true,
+            Action::Help => self.modal = Some(Modal::Help),
+            Action::GoRepos => {
+                self.screen = Screen::Repos;
+                self.focus = Focus::None;
+                if let Some(r) = self.repo.clone() {
+                    self.select_repo_path(&r);
+                }
+            }
+            Action::BackToRepo => {
+                if self.repo.is_some() {
+                    self.screen = Screen::Repo;
+                }
+            }
+            Action::SetTab(t) => self.set_tab(t),
+            Action::Refresh => {
+                self.snap_inflight = false;
+                self.refresh();
+                self.notify("Refreshed", false);
+            }
+            Action::Fetch | Action::Pull | Action::Push => {
+                let Some(repo) = self.repo.clone() else { return };
+                let (op, job) = match action {
+                    Action::Fetch => (Op::Fetch, Job::Fetch { repo }),
+                    Action::Pull => (Op::Pull, Job::Pull { repo }),
+                    _ => (Op::Push, Job::Push { repo }),
+                };
+                self.run_op(op, job);
+            }
+            Action::OpenIdeRepo => {
+                let target = match self.screen {
+                    Screen::Repo => self.repo.clone(),
+                    Screen::Repos => self.selected_repo().map(|r| r.path),
+                };
+                if let Some(t) = target {
+                    self.open_in_editor(t, None);
+                }
+            }
+            Action::OpenIdeSelected => self.open_ide_selected(),
+            Action::Select(list, i) => self.select(list, i),
+            Action::Activate(list, i) => {
+                self.select(list, i);
+                self.activate(list);
+            }
+            Action::ToggleFile(i) => {
+                if let Some(f) = self.snapshot.as_ref().and_then(|s| s.changes.get(i)) {
+                    let p = f.path.clone();
+                    if !self.excluded.remove(&p) {
+                        self.excluded.insert(p);
+                    }
+                }
+                self.files_sel.set(i);
+                self.request_diff(false);
+            }
+            Action::ToggleAll => {
+                if let Some(s) = &self.snapshot {
+                    if self.excluded.is_empty() {
+                        self.excluded = s.changes.iter().map(|c| c.path.clone()).collect();
+                    } else {
+                        self.excluded.clear();
+                    }
+                }
+            }
+            Action::FocusCommit => self.focus = Focus::Commit,
+            Action::FocusRepoFilter => self.focus = Focus::RepoFilter,
+            Action::Commit => self.commit(),
+            Action::OpenSelectedRepo => {
+                if let Some(r) = self.selected_repo() {
+                    if r.path.exists() {
+                        self.open_repo(r.path);
+                    } else {
+                        self.notify(format!("{} no longer exists", display_path(&r.path)), true);
+                    }
+                }
+            }
+            Action::AddRepo => {
+                let start = std::env::current_dir()
+                    .map(|p| display_path(&p))
+                    .unwrap_or_default();
+                self.open_input(
+                    InputKind::AddRepo,
+                    "Add an existing repository",
+                    "Path to a folder inside a git repository (~ works)",
+                    start,
+                );
+            }
+            Action::ScanFolder => {
+                let start = display_path(&self.state.clone_root());
+                self.open_input(
+                    InputKind::ScanFolder,
+                    "Import all repositories in a folder",
+                    "Searches up to 4 levels deep for git repositories",
+                    start,
+                );
+            }
+            Action::CloneUrl => self.open_input(
+                InputKind::CloneUrl,
+                "Clone a repository",
+                "HTTPS or SSH URL (GitHub, GitLab, anything git can reach)",
+                String::new(),
+            ),
+            Action::CloneGithub => self.open_github(),
+            Action::RemoveRepo => {
+                if let Some(r) = self.selected_repo() {
+                    self.state.remove_repo(&r.path);
+                    self.save_state();
+                    let n = self.filtered_repos().len();
+                    self.repos_sel.clamp(n);
+                    self.notify(
+                        format!("Removed {} from the list (files untouched)", r.name()),
+                        false,
+                    );
+                }
+            }
+            Action::Settings => self.open_settings(),
+            Action::NewBranch => self.open_input(
+                InputKind::NewBranch,
+                "New branch",
+                "Created from the current branch and checked out",
+                String::new(),
+            ),
+            Action::CheckoutSelected => self.checkout_selected(),
+            Action::CompareSelected => {
+                let Some(snap) = &self.snapshot else { return };
+                let Some(b) = snap.branches.get(self.branches_sel.selected) else { return };
+                self.cmp_head = Some(b.name.clone());
+                if let Some(cur) = snap.head_branch.clone()
+                    && cur != b.name
+                {
+                    self.cmp_base = Some(cur);
+                }
+                self.comparison = None;
+                self.set_tab(Tab::Compare);
+                self.request_compare();
+            }
+            Action::PickSide(side) => {
+                self.modal = Some(Modal::BranchPicker {
+                    side,
+                    filter: TextInput::default(),
+                });
+                let current = match side {
+                    Side::Base => self.cmp_base.clone(),
+                    Side::Head => self.cmp_head.clone(),
+                };
+                let idx = current
+                    .and_then(|c| self.branch_names().iter().position(|b| *b == c))
+                    .unwrap_or(0);
+                self.modal_sel = Sel::default();
+                self.modal_sel.set(idx);
+            }
+            Action::SwapSides => {
+                std::mem::swap(&mut self.cmp_base, &mut self.cmp_head);
+                self.request_compare();
+            }
+            Action::SetCompareView(v) => self.cmp_view = v,
+            Action::ModalOk => self.modal_ok(),
+            Action::ModalCancel => {
+                if matches!(self.modal, Some(Modal::NoRepo { .. })) {
+                    self.screen = Screen::Repos;
+                }
+                self.modal = None;
+            }
+            Action::ToggleRemember => {
+                if let Some(Modal::NoRepo { remember, .. }) = &mut self.modal {
+                    *remember = !*remember;
+                }
+            }
+            Action::NoRepoLast | Action::NoRepoBrowser => {
+                let Some(Modal::NoRepo { last, remember, .. }) = self.modal.take() else { return };
+                let want_last = action == Action::NoRepoLast;
+                if remember {
+                    self.state.no_repo_action = if want_last {
+                        NoRepoAction::LastRepo
+                    } else {
+                        NoRepoAction::Browser
+                    };
+                    self.save_state();
+                }
+                match (want_last, last) {
+                    (true, Some(l)) => self.open_repo(l),
+                    _ => self.screen = Screen::Repos,
+                }
+            }
+            Action::NoRepoInit => {
+                let Some(Modal::NoRepo { cwd, .. }) = self.modal.take() else { return };
+                self.open_after_add = true;
+                self.worker.run(Job::AddRepo {
+                    path: cwd,
+                    init: true,
+                });
+            }
+            Action::GhToggleProtocol => {
+                if let Some(Modal::Github { ssh, .. }) = &mut self.modal {
+                    *ssh = !*ssh;
+                }
+            }
+            Action::GhEnterToken => self.open_input(
+                InputKind::GithubToken,
+                "GitHub token",
+                "Fine-grained or classic token with repo read access. Stored in the OS keychain only.",
+                String::new(),
+            ),
+            Action::ChooseNoRepo(a) => {
+                self.state.no_repo_action = a;
+                self.save_state();
+            }
+            Action::EditEditor => {
+                let cur = self.state.editor.clone().unwrap_or_default();
+                self.open_input(
+                    InputKind::Editor,
+                    "Editor command",
+                    "e.g. code, zed, idea, subl, nvim. Empty = auto-detect",
+                    cur,
+                );
+            }
+            Action::AutoEditor => {
+                self.state.editor = None;
+                self.save_state();
+            }
+            Action::EditCloneRoot => {
+                let cur = display_path(&self.state.clone_root());
+                self.open_input(
+                    InputKind::CloneRoot,
+                    "Clone folder",
+                    "New clones go into <folder>/<repo-name>",
+                    cur,
+                );
+            }
+            Action::DeleteToken => match github::delete_token() {
+                Ok(()) => {
+                    self.notify("Removed gitrust's token from the keychain", false);
+                    self.open_settings();
+                }
+                Err(e) => self.notify(e, true),
+            },
+        }
+    }
+
+    fn select(&mut self, list: ListId, i: usize) {
+        match list {
+            ListId::Repos => self.repos_sel.set(i),
+            ListId::Files => {
+                self.files_sel.set(i);
+                self.request_diff(false);
+            }
+            ListId::Branches => self.branches_sel.set(i),
+            ListId::CompareFiles => {
+                self.cmp_files_sel.set(i);
+                self.request_compare_diff(false);
+            }
+            ListId::Ahead => self.ahead_sel.set(i),
+            ListId::Behind => self.behind_sel.set(i),
+            ListId::History => self.history_sel.set(i),
+            ListId::Modal => self.modal_sel.set(i),
+        }
+    }
+
+    /// Double-click / Enter on the selected row.
+    fn activate(&mut self, list: ListId) {
+        match list {
+            ListId::Repos => self.do_action(Action::OpenSelectedRepo),
+            ListId::Files | ListId::CompareFiles => self.open_ide_selected(),
+            ListId::Branches => self.checkout_selected(),
+            ListId::Modal => self.modal_ok(),
+            _ => {}
+        }
+    }
+
+    fn commit(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let msg = self.commit_msg.value.trim().to_string();
+        if msg.is_empty() {
+            self.focus = Focus::Commit;
+            self.notify("Write a commit summary first", true);
+            return;
+        }
+        let include: Vec<String> = self
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                s.changes
+                    .iter()
+                    .filter(|c| !self.excluded.contains(&c.path))
+                    .map(|c| c.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if include.is_empty() {
+            self.notify("No files selected to commit", true);
+            return;
+        }
+        self.run_op(
+            Op::Commit,
+            Job::Commit {
+                repo,
+                include,
+                message: msg,
+            },
+        );
+    }
+
+    fn modal_ok(&mut self) {
+        let Some(modal) = self.modal.clone() else {
+            return;
+        };
+        match modal {
+            Modal::Input { kind, input, .. } => {
+                let v = input.value.trim().to_string();
+                self.modal = None;
+                match kind {
+                    InputKind::AddRepo => {
+                        if v.is_empty() {
+                            return;
+                        }
+                        self.worker.run(Job::AddRepo {
+                            path: expand_tilde(&v),
+                            init: false,
+                        });
+                    }
+                    InputKind::ScanFolder => {
+                        let root = expand_tilde(&v);
+                        if !root.is_dir() {
+                            self.notify(format!("{v} is not a folder"), true);
+                            return;
+                        }
+                        self.busy = Some(Op::AddRepo);
+                        self.progress = Some(format!("Scanning {}…", display_path(&root)));
+                        let tx = self.bg_tx.clone();
+                        std::thread::spawn(move || {
+                            let found = scan_for_repos(&root, 4);
+                            let _ = tx.send(Bg::Scanned(root, found));
+                        });
+                    }
+                    InputKind::CloneUrl => {
+                        if v.is_empty() {
+                            return;
+                        }
+                        let dest = self.state.clone_root().join(repo_name_from_url(&v));
+                        self.open_input(
+                            InputKind::CloneDest { url: v },
+                            "Clone into",
+                            "Folder must not exist yet (or be empty)",
+                            display_path(&dest),
+                        );
+                    }
+                    InputKind::CloneDest { url } => {
+                        if !v.is_empty() {
+                            self.clone_into(url, expand_tilde(&v));
+                        }
+                    }
+                    InputKind::NewBranch => {
+                        let Some(repo) = self.repo.clone() else {
+                            return;
+                        };
+                        if v.is_empty() {
+                            return;
+                        }
+                        self.run_op(Op::CreateBranch, Job::CreateBranch { repo, name: v });
+                    }
+                    InputKind::Editor => {
+                        self.state.editor = (!v.is_empty()).then_some(v);
+                        self.save_state();
+                        self.open_settings();
+                    }
+                    InputKind::CloneRoot => {
+                        if !v.is_empty() {
+                            self.state.clone_root = Some(expand_tilde(&v));
+                            self.save_state();
+                        }
+                        self.open_settings();
+                    }
+                    InputKind::GithubToken => {
+                        if v.is_empty() {
+                            return;
+                        }
+                        let tx = self.bg_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Bg::TokenSaved(github::save_token(&v)));
+                        });
+                    }
+                }
+            }
+            Modal::NoRepo { last, .. } => self.do_action(if last.is_some() {
+                Action::NoRepoLast
+            } else {
+                Action::NoRepoBrowser
+            }),
+            Modal::Github { state, .. } => match state {
+                GhState::Loaded { .. } => self.clone_selected_gh(),
+                GhState::NoToken | GhState::Error(_) => self.do_action(Action::GhEnterToken),
+                GhState::Loading => {}
+            },
+            Modal::BranchPicker { side, filter } => {
+                let list = self.filtered_branches();
+                let pick = list.get(self.modal_sel.selected).cloned().or_else(|| {
+                    (!filter.value.trim().is_empty()).then(|| filter.value.trim().to_string())
+                });
+                self.modal = None;
+                if let Some(b) = pick {
+                    match side {
+                        Side::Base => self.cmp_base = Some(b),
+                        Side::Head => self.cmp_head = Some(b),
+                    }
+                    self.request_compare();
+                }
+            }
+            Modal::Settings { .. } | Modal::Help => self.modal = None,
+        }
+    }
+
+    // ---------------------------------------------------------------- keys
+
+    pub fn on_paste(&mut self, s: &str) {
+        if let Some(input) = self.modal_input() {
+            input.insert_str(s);
+            self.modal_sel.set(0);
+        } else if self.focus == Focus::Commit {
+            self.commit_msg.insert_str(s);
+        } else if self.focus == Focus::RepoFilter {
+            self.repo_filter.insert_str(s);
+        }
+    }
+
+    fn modal_input(&mut self) -> Option<&mut TextInput> {
+        match &mut self.modal {
+            Some(Modal::Input { input, .. }) => Some(input),
+            Some(Modal::Github { filter, .. }) | Some(Modal::BranchPicker { filter, .. }) => {
+                Some(filter)
+            }
+            _ => None,
+        }
+    }
+
+    fn modal_list_len(&self) -> usize {
+        match &self.modal {
+            Some(Modal::Github { .. }) => self.filtered_gh().len(),
+            Some(Modal::BranchPicker { .. }) => self.filtered_branches().len(),
+            _ => 0,
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if self.modal.is_some() {
+            return self.on_modal_key(key);
+        }
+        match self.focus {
+            Focus::Commit => {
+                match key.code {
+                    KeyCode::Esc => self.focus = Focus::None,
+                    KeyCode::Enter => self.commit(),
+                    _ => {
+                        self.commit_msg.handle_key(key);
+                    }
+                }
+                return;
+            }
+            Focus::RepoFilter => {
+                let len = self.filtered_repos().len();
+                match key.code {
+                    KeyCode::Esc => {
+                        self.repo_filter.clear();
+                        self.focus = Focus::None;
+                    }
+                    KeyCode::Enter => self.do_action(Action::OpenSelectedRepo),
+                    KeyCode::Up => self.repos_sel.step(-1, len),
+                    KeyCode::Down => self.repos_sel.step(1, len),
+                    _ => {
+                        if self.repo_filter.handle_key(key) {
+                            self.repos_sel.set(0);
+                        }
+                    }
+                }
+                return;
+            }
+            Focus::None => {}
+        }
+
+        // Global keys
+        match key.code {
+            KeyCode::Char('q') => return self.quit = true,
+            KeyCode::Char('?') | KeyCode::F(1) => return self.do_action(Action::Help),
+            KeyCode::Char(',') => return self.do_action(Action::Settings),
+            KeyCode::Char('e') => return self.do_action(Action::OpenIdeSelected),
+            KeyCode::Char('E') => return self.do_action(Action::OpenIdeRepo),
+            _ => {}
+        }
+        match self.screen {
+            Screen::Repos => self.on_repos_key(key),
+            Screen::Repo => self.on_repo_key(key),
+        }
+    }
+
+    fn on_repos_key(&mut self, key: KeyEvent) {
+        let len = self.filtered_repos().len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.repos_sel.step(-1, len),
+            KeyCode::Down | KeyCode::Char('j') => self.repos_sel.step(1, len),
+            KeyCode::PageUp => self.repos_sel.step(-10, len),
+            KeyCode::PageDown => self.repos_sel.step(10, len),
+            KeyCode::Enter => self.do_action(Action::OpenSelectedRepo),
+            KeyCode::Char('/') => self.focus = Focus::RepoFilter,
+            KeyCode::Char('a') => self.do_action(Action::AddRepo),
+            KeyCode::Char('s') => self.do_action(Action::ScanFolder),
+            KeyCode::Char('c') => self.do_action(Action::CloneUrl),
+            KeyCode::Char('g') => self.do_action(Action::CloneGithub),
+            KeyCode::Char('d') | KeyCode::Delete => self.do_action(Action::RemoveRepo),
+            KeyCode::Esc if self.repo.is_some() => self.screen = Screen::Repo,
+            _ => {}
+        }
+    }
+
+    fn on_repo_key(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char('1') => return self.set_tab(Tab::Changes),
+            KeyCode::Char('2') => return self.set_tab(Tab::Branches),
+            KeyCode::Char('3') => return self.set_tab(Tab::Compare),
+            KeyCode::Char('4') => return self.set_tab(Tab::History),
+            KeyCode::Tab | KeyCode::BackTab => {
+                let i = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
+                let back = key.code == KeyCode::BackTab || shift;
+                let n = Tab::ALL.len();
+                return self.set_tab(Tab::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]);
+            }
+            KeyCode::Char('r') | KeyCode::F(5) => return self.do_action(Action::Refresh),
+            KeyCode::Char('f') => return self.do_action(Action::Fetch),
+            KeyCode::Char('p') => return self.do_action(Action::Pull),
+            KeyCode::Char('P') => return self.do_action(Action::Push),
+            KeyCode::Char('b') | KeyCode::Esc => return self.do_action(Action::GoRepos),
+            _ => {}
+        }
+        let page = self.diff_height.max(1) as isize;
+        match self.tab {
+            Tab::Changes => {
+                let len = self.snapshot.as_ref().map_or(0, |s| s.changes.len());
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.files_sel.step(-1, len);
+                        self.request_diff(false);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.files_sel.step(1, len);
+                        self.request_diff(false);
+                    }
+                    KeyCode::Char(' ') => {
+                        self.do_action(Action::ToggleFile(self.files_sel.selected))
+                    }
+                    KeyCode::Char('a') => self.do_action(Action::ToggleAll),
+                    KeyCode::Char('c') => self.focus = Focus::Commit,
+                    KeyCode::Enter => self.open_ide_selected(),
+                    KeyCode::PageDown | KeyCode::Char('J') => self.scroll(ScrollId::Diff, page),
+                    KeyCode::PageUp | KeyCode::Char('K') => self.scroll(ScrollId::Diff, -page),
+                    _ => {}
+                }
+            }
+            Tab::Branches => {
+                let len = self.snapshot.as_ref().map_or(0, |s| s.branches.len());
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.branches_sel.step(-1, len),
+                    KeyCode::Down | KeyCode::Char('j') => self.branches_sel.step(1, len),
+                    KeyCode::Enter => self.checkout_selected(),
+                    KeyCode::Char('n') => self.do_action(Action::NewBranch),
+                    KeyCode::Char('c') => self.do_action(Action::CompareSelected),
+                    _ => {}
+                }
+            }
+            Tab::Compare => match key.code {
+                KeyCode::Char('s') => self.do_action(Action::SwapSides),
+                KeyCode::Char('v') => {
+                    self.cmp_view = match self.cmp_view {
+                        CompareView::Files => CompareView::Commits,
+                        CompareView::Commits => CompareView::Files,
+                    }
+                }
+                KeyCode::Char('B') => self.do_action(Action::PickSide(Side::Base)),
+                KeyCode::Char('H') | KeyCode::Char('C') => {
+                    self.do_action(Action::PickSide(Side::Head))
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
+                    let d = if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {
+                        -1
+                    } else {
+                        1
+                    };
+                    match (&self.comparison, self.cmp_view) {
+                        (Some(Ok(c)), CompareView::Files) => {
+                            let n = c.files.len();
+                            self.cmp_files_sel.step(d, n);
+                            self.request_compare_diff(false);
+                        }
+                        (Some(Ok(c)), CompareView::Commits) => {
+                            let n = c.ahead.len();
+                            self.ahead_sel.step(d, n);
+                        }
+                        _ => {}
+                    }
+                }
+                KeyCode::Enter => self.open_ide_selected(),
+                KeyCode::PageDown | KeyCode::Char('J') => self.scroll(ScrollId::CompareDiff, page),
+                KeyCode::PageUp | KeyCode::Char('K') => self.scroll(ScrollId::CompareDiff, -page),
+                _ => {}
+            },
+            Tab::History => {
+                let len = match &self.history {
+                    Some(Ok(h)) => h.len(),
+                    _ => 0,
+                };
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.history_sel.step(-1, len),
+                    KeyCode::Down | KeyCode::Char('j') => self.history_sel.step(1, len),
+                    KeyCode::PageUp => self.history_sel.step(-page, len),
+                    KeyCode::PageDown => self.history_sel.step(page, len),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn on_modal_key(&mut self, key: KeyEvent) {
+        if matches!(self.modal, Some(Modal::Help)) {
+            self.modal = None;
+            return;
+        }
+        let len = self.modal_list_len();
+        match key.code {
+            KeyCode::Esc => return self.do_action(Action::ModalCancel),
+            KeyCode::Enter => return self.modal_ok(),
+            KeyCode::Up => return self.modal_sel.step(-1, len),
+            KeyCode::Down => return self.modal_sel.step(1, len),
+            KeyCode::PageUp => return self.modal_sel.step(-10, len),
+            KeyCode::PageDown => return self.modal_sel.step(10, len),
+            KeyCode::Tab if matches!(self.modal, Some(Modal::Github { .. })) => {
+                return self.do_action(Action::GhToggleProtocol);
+            }
+            _ => {}
+        }
+        if let Some(Modal::NoRepo { .. }) = &self.modal {
+            match key.code {
+                KeyCode::Char('l') => self.do_action(Action::NoRepoLast),
+                KeyCode::Char('b') => self.do_action(Action::NoRepoBrowser),
+                KeyCode::Char('i') => self.do_action(Action::NoRepoInit),
+                KeyCode::Char(' ') => self.do_action(Action::ToggleRemember),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(input) = self.modal_input()
+            && input.handle_key(key)
+            && len > 0
+        {
+            self.modal_sel = Sel::default();
+            self.modal_sel.follow = true;
+        }
+    }
+
+    // --------------------------------------------------------------- mouse
+
+    pub fn hit_at(&self, pos: Position) -> Option<Action> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, a)| a.clone())
+    }
+
+    pub fn on_mouse(&mut self, ev: MouseEvent) {
+        let pos = Position::new(ev.column, ev.row);
+        match ev.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => self.hover = Some(pos),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.hover = Some(pos);
+                let Some(action) = self.hit_at(pos) else {
+                    // Clicking empty space drops text focus.
+                    self.focus = Focus::None;
+                    return;
+                };
+                let now = Instant::now();
+                let double = matches!(&self.last_click, Some((a, t)) if *a == action && now.duration_since(*t) < DOUBLE_CLICK);
+                self.last_click = Some((action.clone(), now));
+                if !matches!(
+                    action,
+                    Action::FocusCommit | Action::FocusRepoFilter | Action::Commit
+                ) {
+                    self.focus = Focus::None;
+                }
+                match (double, &action) {
+                    (true, Action::Select(list, i)) => {
+                        self.last_click = None;
+                        self.do_action(Action::Activate(*list, *i));
+                    }
+                    _ => self.do_action(action),
+                }
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let d = if ev.kind == MouseEventKind::ScrollDown {
+                    WHEEL_STEP
+                } else {
+                    -WHEEL_STEP
+                };
+                if let Some(id) = self
+                    .scrolls
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(pos))
+                    .map(|(_, id)| *id)
+                {
+                    self.scroll(id, d);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn scroll(&mut self, id: ScrollId, delta: isize) {
+        let apply = |v: &mut usize, max: usize| {
+            *v = (*v as isize + delta).clamp(0, max as isize) as usize;
+        };
+        match id {
+            ScrollId::Diff => {
+                let n = match &self.diff {
+                    Some(Ok(d)) => d.lines.len(),
+                    _ => 0,
+                };
+                apply(&mut self.diff_scroll, n.saturating_sub(1));
+            }
+            ScrollId::CompareDiff => {
+                let n = match &self.cmp_diff {
+                    Some(Ok(d)) => d.lines.len(),
+                    _ => 0,
+                };
+                apply(&mut self.cmp_diff_scroll, n.saturating_sub(1));
+            }
+            ScrollId::List(list) => {
+                let (sel, len) = match list {
+                    ListId::Repos => (&mut self.repos_sel, self.state.repos.len()),
+                    ListId::Files => (
+                        &mut self.files_sel,
+                        self.snapshot.as_ref().map_or(0, |s| s.changes.len()),
+                    ),
+                    ListId::Branches => (
+                        &mut self.branches_sel,
+                        self.snapshot.as_ref().map_or(0, |s| s.branches.len()),
+                    ),
+                    ListId::CompareFiles | ListId::Ahead | ListId::Behind => {
+                        let (f, a, b) = match &self.comparison {
+                            Some(Ok(c)) => (c.files.len(), c.ahead.len(), c.behind.len()),
+                            _ => (0, 0, 0),
+                        };
+                        match list {
+                            ListId::CompareFiles => (&mut self.cmp_files_sel, f),
+                            ListId::Ahead => (&mut self.ahead_sel, a),
+                            _ => (&mut self.behind_sel, b),
+                        }
+                    }
+                    ListId::History => (
+                        &mut self.history_sel,
+                        match &self.history {
+                            Some(Ok(h)) => h.len(),
+                            _ => 0,
+                        },
+                    ),
+                    ListId::Modal => {
+                        let n = self.modal_list_len();
+                        (&mut self.modal_sel, n)
+                    }
+                };
+                sel.follow = false;
+                apply(&mut sel.offset, len.saturating_sub(1));
+            }
+        }
+    }
+}

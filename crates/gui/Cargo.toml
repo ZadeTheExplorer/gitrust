@@ -1,0 +1,12 @@
+[package]
+name = "gitrust"
+description = "gitrust desktop app (egui)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gitrust-core.workspace = true
+eframe = { version = "0.38", features = ["persistence"] }
+egui = "0.38"
+rfd = "0.18"
+serde.workspace = true

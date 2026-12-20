@@ -3,10 +3,13 @@
 //! [`Event`] while the UI keeps painting.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
+use crate::clone;
+use crate::compare::{self, CommitInfo, Comparison};
 use crate::git_ops::{self, FileDiff, Snapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +22,7 @@ pub enum Op {
     Pull,
     Push,
     AddRepo,
+    Clone,
 }
 
 impl Op {
@@ -32,6 +36,7 @@ impl Op {
             Op::Pull => "Pulling",
             Op::Push => "Pushing",
             Op::AddRepo => "Opening repository",
+            Op::Clone => "Cloning",
         }
     }
 
@@ -82,6 +87,30 @@ pub enum Job {
         path: PathBuf,
         init: bool,
     },
+    /// Branch comparison (merge base of `base`..`head`).
+    Compare {
+        generation: u64,
+        repo: PathBuf,
+        base: String,
+        head: String,
+    },
+    CompareDiff {
+        generation: u64,
+        repo: PathBuf,
+        base: String,
+        head: String,
+        path: String,
+        old_path: Option<String>,
+    },
+    Log {
+        generation: u64,
+        repo: PathBuf,
+        limit: usize,
+    },
+    Clone {
+        url: String,
+        dest: PathBuf,
+    },
 }
 
 pub enum Event {
@@ -99,31 +128,50 @@ pub enum Event {
         result: git_ops::Result<String>,
     },
     RepoAdded(git_ops::Result<PathBuf>),
+    Compare {
+        generation: u64,
+        result: git_ops::Result<Comparison>,
+    },
+    CompareDiff {
+        generation: u64,
+        result: git_ops::Result<FileDiff>,
+    },
+    Log {
+        generation: u64,
+        result: git_ops::Result<Vec<CommitInfo>>,
+    },
+    Cloned(git_ops::Result<PathBuf>),
 }
 
 pub struct Worker {
     tx: Sender<Event>,
     pub rx: Receiver<Event>,
-    ctx: egui::Context,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Worker {
-    pub fn new(ctx: egui::Context) -> Self {
+    /// `wake` is called after every event is sent, so the UI can redraw
+    /// (egui: `request_repaint`; a TUI can ignore it and poll `rx`).
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (tx, rx) = unbounded();
-        Self { tx, rx, ctx }
+        Self {
+            tx,
+            rx,
+            wake: Arc::new(wake),
+        }
     }
 
     /// Runs a job on its own thread. Snapshot and diff jobs carry a
     /// generation number so the UI can drop stale results.
     pub fn run(&self, job: Job) {
         let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
+        let wake = self.wake.clone();
         thread::Builder::new()
             .name("gitrust-job".into())
             .spawn(move || {
                 let send = |e: Event| {
                     let _ = tx.send(e);
-                    ctx.request_repaint();
+                    wake();
                 };
                 let progress = |msg: String| send(Event::Progress(msg));
                 match job {
@@ -182,6 +230,43 @@ impl Worker {
                             git_ops::discover(&path)
                         };
                         send(Event::RepoAdded(r));
+                    }
+                    Job::Compare {
+                        generation,
+                        repo,
+                        base,
+                        head,
+                    } => send(Event::Compare {
+                        generation,
+                        result: compare::compare(&repo, &base, &head),
+                    }),
+                    Job::CompareDiff {
+                        generation,
+                        repo,
+                        base,
+                        head,
+                        path,
+                        old_path,
+                    } => send(Event::CompareDiff {
+                        generation,
+                        result: compare::compare_file_diff(
+                            &repo,
+                            &base,
+                            &head,
+                            &path,
+                            old_path.as_deref(),
+                        ),
+                    }),
+                    Job::Log {
+                        generation,
+                        repo,
+                        limit,
+                    } => send(Event::Log {
+                        generation,
+                        result: compare::log(&repo, limit),
+                    }),
+                    Job::Clone { url, dest } => {
+                        send(Event::Cloned(clone::clone_repo(&url, &dest, &progress)))
                     }
                 }
             })

@@ -1,17 +1,18 @@
-[package]
-name = "gitrust"
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/gui", "crates/tui"]
+default-members = ["crates/gui", "crates/tui"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
 
-[dependencies]
+[workspace.dependencies]
+gitrust-core = { path = "crates/core" }
 crossbeam-channel = "0.5.17"
-eframe = { version = "0.38", features = ["persistence"] }
-egui = "0.38"
 git2 = { version = "0.21", features = ["https", "ssh", "vendored-libgit2"] }
-rfd = "0.18"
 serde = { version = "1.0.230", features = ["derive"] }
-
-[dev-dependencies]
 tempfile = "3.27.0"
 
 [profile.release]

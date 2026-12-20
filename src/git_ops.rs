@@ -68,6 +68,31 @@ pub struct Snapshot {
     pub changes: Vec<FileChange>,
     pub branches: Vec<BranchInfo>,
     pub has_remote: bool,
+    /// HEAD commit id, used to tell when history needs reloading.
+    pub head_oid: Option<String>,
+    /// HEAD commit is already on its upstream (undo/amend would rewrite shared history).
+    pub head_pushed: bool,
+    /// Full message of the HEAD commit (for amend / undo prefill).
+    pub head_message: Option<String>,
+    pub stashes: Vec<StashInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StashInfo {
+    pub index: usize,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitInfo {
+    pub id: String,
+    pub summary: String,
+    pub message: String,
+    pub author: String,
+    pub email: String,
+    /// Seconds since the Unix epoch.
+    pub time: i64,
+    pub parents: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +118,8 @@ pub struct FileDiff {
     pub lines: Vec<DiffLine>,
     pub binary: bool,
     pub truncated: bool,
+    /// Longest line in chars, so the view can size horizontal scrolling.
+    pub max_line_len: usize,
 }
 
 /// Hard cap on diff lines kept in memory; beyond this the diff is truncated.
@@ -141,8 +168,13 @@ fn status_kind(s: Status) -> Option<ChangeKind> {
 }
 
 pub fn snapshot(path: &Path) -> Result<Snapshot> {
-    let repo = Repository::open(path).map_err(err)?;
+    let mut repo = Repository::open(path).map_err(err)?;
     let mut snap = Snapshot::default();
+
+    if let Ok(commit) = repo.head().and_then(|h| h.peel_to_commit()) {
+        snap.head_oid = Some(commit.id().to_string());
+        snap.head_message = commit.message().ok().map(str::to_string);
+    }
 
     // --- HEAD / upstream -------------------------------------------------
     match repo.head() {
@@ -159,6 +191,8 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
                     {
                         snap.ahead = a;
                         snap.behind = b;
+                        snap.head_pushed =
+                            l == u || repo.graph_descendant_of(u, l).unwrap_or(false);
                     }
                 }
                 snap.head_branch = Some(name);
@@ -195,6 +229,16 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     };
 
     snap.has_remote = repo.remotes().map(|r| !r.is_empty()).unwrap_or(false);
+
+    let mut stashes = Vec::new();
+    let _ = repo.stash_foreach(|index, message, _oid| {
+        stashes.push(StashInfo {
+            index,
+            message: message.to_string(),
+        });
+        true
+    });
+    snap.stashes = stashes;
 
     // --- working tree status --------------------------------------------
     let mut opts = StatusOptions::new();
@@ -271,6 +315,10 @@ pub fn file_diff(repo_path: &Path, file: &str) -> Result<FileDiff> {
         .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
         .map_err(err)?;
 
+    render_diff(&diff, file)
+}
+
+fn render_diff(diff: &git2::Diff, file: &str) -> Result<FileDiff> {
     let mut out = FileDiff {
         path: file.to_string(),
         ..Default::default()
@@ -326,6 +374,12 @@ pub fn file_diff(repo_path: &Path, file: &str) -> Result<FileDiff> {
         return Err(err(e));
     }
     out.truncated = truncated;
+    out.max_line_len = out
+        .lines
+        .iter()
+        .map(|l| l.text.chars().count())
+        .max()
+        .unwrap_or(0);
 
     if out.lines.is_empty() && !out.binary {
         let delta_status = diff.deltas().next().map(|d| d.status());
@@ -354,11 +408,11 @@ pub fn file_diff(repo_path: &Path, file: &str) -> Result<FileDiff> {
 /// Like the checkbox model in popular GUI clients: included files are staged
 /// from the work tree, every other path is reset to HEAD in the index, then
 /// the index is committed.
-pub fn commit(repo_path: &Path, include: &[String], message: &str) -> Result<String> {
+pub fn commit(repo_path: &Path, include: &[String], message: &str, amend: bool) -> Result<String> {
     if message.trim().is_empty() {
         return Err("Commit message is empty".into());
     }
-    if include.is_empty() {
+    if include.is_empty() && !amend {
         return Err("No files selected".into());
     }
     let repo = Repository::open(repo_path).map_err(err)?;
@@ -391,16 +445,34 @@ pub fn commit(repo_path: &Path, include: &[String], message: &str) -> Result<Str
     let tree_id = index.write_tree().map_err(err)?;
     let tree = repo.find_tree(tree_id).map_err(err)?;
 
+    let sig = repo
+        .signature()
+        .map_err(|_| "Set user.name and user.email in your git config first".to_string())?;
+
+    if amend {
+        let head = head_commit.ok_or("There is no commit to amend")?;
+        if repo.state() != git2::RepositoryState::Clean {
+            return Err("Finish the merge or rebase before amending".into());
+        }
+        let oid = head
+            .amend(
+                Some("HEAD"),
+                None,
+                Some(&sig),
+                None,
+                Some(message),
+                Some(&tree),
+            )
+            .map_err(err)?;
+        return Ok(format!("Amended last commit ({})", &oid.to_string()[..8]));
+    }
+
     if let Some(parent) = &head_commit
         && parent.tree_id() == tree_id
         && repo.state() != git2::RepositoryState::Merge
     {
         return Err("Nothing to commit for the selected files".into());
     }
-
-    let sig = repo
-        .signature()
-        .map_err(|_| "Set user.name and user.email in your git config first".to_string())?;
 
     // Merge commits (after resolving conflicts) get MERGE_HEAD as 2nd parent.
     let mut parents = Vec::new();
@@ -842,6 +914,272 @@ pub fn push(repo_path: &Path, progress: Progress) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+/// Commits reachable from HEAD, newest first.
+pub fn history(repo_path: &Path, limit: usize) -> Result<Vec<CommitInfo>> {
+    let repo = Repository::open(repo_path).map_err(err)?;
+    let mut walk = repo.revwalk().map_err(err)?;
+    if walk.push_head().is_err() {
+        return Ok(Vec::new()); // unborn branch
+    }
+    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
+        .map_err(err)?;
+    let mut out = Vec::with_capacity(limit.min(4096));
+    for oid in walk.take(limit) {
+        let oid = oid.map_err(err)?;
+        let c = repo.find_commit(oid).map_err(err)?;
+        let author = c.author();
+        out.push(CommitInfo {
+            id: oid.to_string(),
+            summary: c.summary().ok().flatten().unwrap_or("").to_string(),
+            message: c.message().ok().unwrap_or("").to_string(),
+            author: author.name().ok().unwrap_or("").to_string(),
+            email: author.email().ok().unwrap_or("").to_string(),
+            time: author.when().seconds(),
+            parents: c.parent_count(),
+        });
+    }
+    Ok(out)
+}
+
+fn commit_diff<'r>(repo: &'r Repository, id: &str, file: Option<&str>) -> Result<git2::Diff<'r>> {
+    let oid = git2::Oid::from_str(id).map_err(err)?;
+    let commit = repo.find_commit(oid).map_err(err)?;
+    let tree = commit.tree().map_err(err)?;
+    let parent_tree = match commit.parent(0) {
+        Ok(p) => Some(p.tree().map_err(err)?),
+        Err(_) => None,
+    };
+    let mut opts = DiffOptions::new();
+    opts.context_lines(3);
+    if let Some(f) = file {
+        opts.pathspec(f).disable_pathspec_match(true);
+    }
+    repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
+        .map_err(err)
+}
+
+/// Files changed by a commit (against its first parent).
+pub fn commit_files(repo_path: &Path, id: &str) -> Result<Vec<FileChange>> {
+    let repo = Repository::open(repo_path).map_err(err)?;
+    let diff = commit_diff(&repo, id, None)?;
+    let mut out = Vec::new();
+    for d in diff.deltas() {
+        let kind = match d.status() {
+            Delta::Added | Delta::Copied => ChangeKind::Added,
+            Delta::Deleted => ChangeKind::Deleted,
+            Delta::Renamed => ChangeKind::Renamed,
+            Delta::Typechange => ChangeKind::TypeChange,
+            Delta::Conflicted => ChangeKind::Conflicted,
+            _ => ChangeKind::Modified,
+        };
+        let file = d.new_file().path().or_else(|| d.old_file().path());
+        if let Some(p) = file {
+            out.push(FileChange {
+                path: p.to_string_lossy().replace('\\', "/"),
+                kind,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn commit_file_diff(repo_path: &Path, id: &str, file: &str) -> Result<FileDiff> {
+    let repo = Repository::open(repo_path).map_err(err)?;
+    let diff = commit_diff(&repo, id, Some(file))?;
+    render_diff(&diff, file)
+}
+
+/// Undoes the HEAD commit but keeps its changes in the work tree
+/// (a soft reset). Returns the undone commit's message so the UI can
+/// put it back in the commit box.
+pub fn undo_last_commit(repo_path: &Path) -> Result<String> {
+    let snap = snapshot(repo_path)?;
+    if snap.head_pushed {
+        return Err(
+            "The last commit is already pushed; undoing it would rewrite shared history".into(),
+        );
+    }
+    let repo = Repository::open(repo_path).map_err(err)?;
+    if repo.state() != git2::RepositoryState::Clean {
+        return Err("Finish the merge or rebase first".into());
+    }
+    let head = repo.head().and_then(|h| h.peel_to_commit()).map_err(err)?;
+    let message = head.message().ok().unwrap_or("").to_string();
+    match head.parent(0) {
+        Ok(parent) => {
+            repo.reset(parent.as_object(), git2::ResetType::Soft, None)
+                .map_err(err)?;
+        }
+        Err(_) => {
+            // Undoing the very first commit: delete the branch ref so HEAD
+            // is unborn again; files and index stay as they are.
+            let mut r = repo.head().map_err(err)?;
+            r.delete().map_err(err)?;
+        }
+    }
+    Ok(message)
+}
+
+// ---------------------------------------------------------------------------
+// Stash
+// ---------------------------------------------------------------------------
+
+pub fn stash_save(repo_path: &Path) -> Result<String> {
+    let mut repo = Repository::open(repo_path).map_err(err)?;
+    let sig = repo
+        .signature()
+        .map_err(|_| "Set user.name and user.email in your git config first".to_string())?;
+    let branch = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().ok().map(str::to_string))
+        .unwrap_or_else(|| "HEAD".into());
+    let msg = format!("gitrust: stash on {branch}");
+    repo.stash_save(&sig, &msg, Some(git2::StashFlags::INCLUDE_UNTRACKED))
+        .map_err(|e| {
+            if e.code() == ErrorCode::NotFound {
+                "No local changes to stash".to_string()
+            } else {
+                err(e)
+            }
+        })?;
+    Ok("Stashed all changes".into())
+}
+
+pub fn stash_pop(repo_path: &Path, index: usize) -> Result<String> {
+    let mut repo = Repository::open(repo_path).map_err(err)?;
+    let mut opts = git2::StashApplyOptions::new();
+    opts.reinstantiate_index();
+    repo.stash_pop(index, Some(&mut opts)).map_err(|e| {
+        if e.code() == ErrorCode::Conflict {
+            "Restoring would overwrite local changes. Commit or stash them first.".to_string()
+        } else {
+            err(e)
+        }
+    })?;
+    Ok("Restored stashed changes".into())
+}
+
+pub fn stash_drop(repo_path: &Path, index: usize) -> Result<String> {
+    let mut repo = Repository::open(repo_path).map_err(err)?;
+    repo.stash_drop(index).map_err(err)?;
+    Ok("Discarded stash".into())
+}
+
+// ---------------------------------------------------------------------------
+// Clone
+// ---------------------------------------------------------------------------
+
+/// Folder name a clone of `url` would get ("https://x/y/repo.git" -> "repo").
+pub fn repo_name_from_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed);
+    last.strip_suffix(".git").unwrap_or(last).to_string()
+}
+
+/// Accepts full URLs, scp-style SSH (`git@host:o/r.git`) and GitHub
+/// shorthand (`owner/repo`), which expands to an HTTPS GitHub URL.
+pub fn normalize_clone_url(input: &str) -> String {
+    let s = input.trim();
+    let is_shorthand = !s.contains(':')
+        && !s.starts_with('/')
+        && !s.starts_with('.')
+        && s.split('/').count() == 2
+        && s.split('/').all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        });
+    if is_shorthand {
+        format!("https://github.com/{}.git", s.trim_end_matches(".git"))
+    } else {
+        s.to_string()
+    }
+}
+
+#[allow(clippy::redundant_closure_call)]
+pub fn clone(url: &str, dest: &Path, progress: Progress) -> Result<PathBuf> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Enter a repository URL".into());
+    }
+    if dest.exists()
+        && dest
+            .read_dir()
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true)
+    {
+        return Err(format!(
+            "{} already exists and is not empty",
+            dest.display()
+        ));
+    }
+    progress(format!("Cloning {url}…"));
+
+    // Credential/progress callbacks need a repo for config lookup; use the
+    // global config through a throwaway handle where possible.
+    let native = (|| -> std::result::Result<Repository, git2::Error> {
+        let cfg = git2::Config::open_default().ok();
+        let mut cb = RemoteCallbacks::new();
+        let mut attempts = 0u32;
+        cb.credentials(move |u, username, allowed| {
+            attempts += 1;
+            if attempts > 4 {
+                return Err(git2::Error::from_str("authentication failed"));
+            }
+            if allowed.contains(CredentialType::SSH_KEY) {
+                return git2::Cred::ssh_key_from_agent(username.unwrap_or("git"));
+            }
+            if allowed.contains(CredentialType::USER_PASS_PLAINTEXT)
+                && let Some(c) = &cfg
+            {
+                return git2::Cred::credential_helper(c, u, username);
+            }
+            git2::Cred::default()
+        });
+        cb.transfer_progress(|p| {
+            if p.total_objects() > 0 {
+                progress(format!(
+                    "Receiving objects {}/{} ({} KiB)",
+                    p.received_objects(),
+                    p.total_objects(),
+                    p.received_bytes() / 1024
+                ));
+            }
+            true
+        });
+        let mut fo = FetchOptions::new();
+        fo.remote_callbacks(cb);
+        git2::build::RepoBuilder::new()
+            .fetch_options(fo)
+            .clone(url, dest)
+    })();
+
+    match native {
+        Ok(repo) => repo
+            .workdir()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "clone produced a bare repository".into()),
+        Err(e) if should_fallback(&e) => {
+            progress("Native clone failed, retrying with git CLI…".into());
+            // libgit2 may have left a partial directory behind.
+            let _ = std::fs::remove_dir_all(dest);
+            let parent = dest.parent().unwrap_or(Path::new("."));
+            let dest_s = dest.to_string_lossy().to_string();
+            git_cli(parent, &["clone", url, &dest_s])?;
+            Ok(dest.to_path_buf())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(dest);
+            Err(err(e))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests: real repositories in temp dirs, including a local "remote".
 // ---------------------------------------------------------------------------
 
@@ -878,18 +1216,18 @@ mod tests {
         assert_eq!(snap.changes.len(), 2);
         assert!(snap.changes.iter().all(|c| c.kind == ChangeKind::Added));
 
-        commit(&root, &["a.txt".into()], "first").unwrap();
+        commit(&root, &["a.txt".into()], "first", false).unwrap();
         let snap = snapshot(&root).unwrap();
         assert_eq!(snap.changes.len(), 1);
         assert_eq!(snap.changes[0].path, "dir/b.txt");
 
         // Modify + delete, commit both.
         write(&root, "a.txt", "a\nmore\n");
-        commit(&root, &["dir/b.txt".into()], "second").unwrap();
+        commit(&root, &["dir/b.txt".into()], "second", false).unwrap();
         fs::remove_file(root.join("a.txt")).unwrap();
         let snap = snapshot(&root).unwrap();
         assert_eq!(snap.changes[0].kind, ChangeKind::Deleted);
-        commit(&root, &["a.txt".into()], "third").unwrap();
+        commit(&root, &["a.txt".into()], "third", false).unwrap();
         assert!(snapshot(&root).unwrap().changes.is_empty());
     }
 
@@ -898,7 +1236,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = new_repo(tmp.path());
         write(&root, "f.rs", "one\ntwo\nthree\n");
-        commit(&root, &["f.rs".into()], "init").unwrap();
+        commit(&root, &["f.rs".into()], "init", false).unwrap();
         write(&root, "f.rs", "one\n2\nthree\n");
         let d = file_diff(&root, "f.rs").unwrap();
         assert!(!d.binary);
@@ -928,7 +1266,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = new_repo(tmp.path());
         write(&root, "keep.txt", "orig\n");
-        commit(&root, &["keep.txt".into()], "init").unwrap();
+        commit(&root, &["keep.txt".into()], "init", false).unwrap();
         write(&root, "keep.txt", "changed\n");
         write(&root, "junk.txt", "junk\n");
         discard(&root, &["keep.txt".into(), "junk.txt".into()]).unwrap();
@@ -942,7 +1280,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = new_repo(tmp.path());
         write(&root, "x.txt", "x\n");
-        commit(&root, &["x.txt".into()], "init").unwrap();
+        commit(&root, &["x.txt".into()], "init", false).unwrap();
         let main = snapshot(&root).unwrap().head_branch.unwrap();
 
         create_branch(&root, "feature", true).unwrap();
@@ -951,7 +1289,7 @@ mod tests {
             Some("feature")
         );
         write(&root, "y.txt", "y\n");
-        commit(&root, &["y.txt".into()], "feature work").unwrap();
+        commit(&root, &["y.txt".into()], "feature work", false).unwrap();
 
         checkout_branch(&root, &main, false).unwrap();
         assert!(!root.join("y.txt").exists());
@@ -973,7 +1311,7 @@ mod tests {
         let a = new_repo(&tmp.path().join("a"));
         Repository::open(&a).unwrap().remote("origin", url).unwrap();
         write(&a, "f.txt", "1\n");
-        commit(&a, &["f.txt".into()], "c1").unwrap();
+        commit(&a, &["f.txt".into()], "c1", false).unwrap();
         let s = snapshot(&a).unwrap();
         assert!(s.upstream.is_none());
         push(&a, &noop).unwrap();
@@ -994,7 +1332,7 @@ mod tests {
 
         // A pushes again; B fetches, sees behind=1, pulls (fast-forward).
         write(&a, "f.txt", "1\n2\n");
-        commit(&a, &["f.txt".into()], "c2").unwrap();
+        commit(&a, &["f.txt".into()], "c2", false).unwrap();
         assert_eq!(snapshot(&a).unwrap().ahead, 1);
         push(&a, &noop).unwrap();
         assert_eq!(snapshot(&a).unwrap().ahead, 0);
@@ -1007,10 +1345,10 @@ mod tests {
 
         // Diverge: both commit different files; B's push is rejected, pull merges.
         write(&a, "a.txt", "a\n");
-        commit(&a, &["a.txt".into()], "a only").unwrap();
+        commit(&a, &["a.txt".into()], "a only", false).unwrap();
         push(&a, &noop).unwrap();
         write(&b, "b.txt", "b\n");
-        commit(&b, &["b.txt".into()], "b only").unwrap();
+        commit(&b, &["b.txt".into()], "b only", false).unwrap();
         assert!(push(&b, &noop).is_err(), "non-fast-forward push must fail");
         let msg = pull(&b, &noop).unwrap();
         assert!(msg.contains("Merged"), "{msg}");
@@ -1026,5 +1364,168 @@ mod tests {
         assert_eq!(s.head_branch.as_deref(), Some("topic"));
         assert_eq!(s.upstream.as_deref(), Some("origin/topic"));
         let _ = branch;
+    }
+    #[test]
+    fn history_and_commit_diff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = new_repo(tmp.path());
+        assert!(
+            history(&root, 10).unwrap().is_empty(),
+            "unborn repo has no history"
+        );
+        write(&root, "a.txt", "1\n");
+        commit(&root, &["a.txt".into()], "first", false).unwrap();
+        write(&root, "a.txt", "1\n2\n");
+        write(&root, "b.txt", "b\n");
+        commit(
+            &root,
+            &["a.txt".into(), "b.txt".into()],
+            "second\n\nbody text",
+            false,
+        )
+        .unwrap();
+
+        let h = history(&root, 10).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].summary, "second");
+        assert!(h[0].message.contains("body text"));
+        assert_eq!(h[0].author, "Test");
+        assert_eq!(history(&root, 1).unwrap().len(), 1, "limit respected");
+
+        let files = commit_files(&root, &h[0].id).unwrap();
+        let mut paths: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+        paths.sort_by_key(|p| p.0);
+        assert_eq!(
+            paths,
+            vec![
+                ("a.txt", ChangeKind::Modified),
+                ("b.txt", ChangeKind::Added)
+            ]
+        );
+        let d = commit_file_diff(&root, &h[0].id, "a.txt").unwrap();
+        assert!(
+            d.lines
+                .iter()
+                .any(|l| l.kind == LineKind::Added && l.text == "2")
+        );
+        // Root commit diffs against the empty tree.
+        let files = commit_files(&root, &h[1].id).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].kind, ChangeKind::Added);
+    }
+
+    #[test]
+    fn undo_and_amend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = new_repo(tmp.path());
+        write(&root, "a.txt", "1\n");
+        commit(&root, &["a.txt".into()], "first", false).unwrap();
+        write(&root, "b.txt", "b\n");
+        commit(&root, &["b.txt".into()], "add b\n\ndetails", false).unwrap();
+
+        // Undo keeps the changes and returns the message.
+        let msg = undo_last_commit(&root).unwrap();
+        assert!(msg.starts_with("add b"));
+        assert_eq!(history(&root, 10).unwrap().len(), 1);
+        let snap = snapshot(&root).unwrap();
+        assert_eq!(snap.changes.len(), 1);
+        assert_eq!(snap.changes[0].path, "b.txt");
+        assert!(root.join("b.txt").exists());
+
+        // Amend: add b.txt into "first" with a new message.
+        commit(&root, &["b.txt".into()], "first, amended", true).unwrap();
+        let h = history(&root, 10).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].summary, "first, amended");
+        assert_eq!(commit_files(&root, &h[0].id).unwrap().len(), 2);
+        // Message-only amend with nothing selected.
+        commit(&root, &[], "renamed", true).unwrap();
+        assert_eq!(history(&root, 10).unwrap()[0].summary, "renamed");
+        assert!(snapshot(&root).unwrap().changes.is_empty());
+
+        // Undoing the very first commit leaves an unborn branch with files intact.
+        undo_last_commit(&root).unwrap();
+        assert!(history(&root, 10).unwrap().is_empty());
+        assert_eq!(snapshot(&root).unwrap().changes.len(), 2);
+        assert!(commit(&root, &[], "x", true).is_err(), "nothing to amend");
+    }
+
+    #[test]
+    fn undo_refuses_pushed_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_dir = tmp.path().join("remote.git");
+        Repository::init_bare(&remote_dir).unwrap();
+        let a = new_repo(&tmp.path().join("a"));
+        Repository::open(&a)
+            .unwrap()
+            .remote("origin", remote_dir.to_str().unwrap())
+            .unwrap();
+        write(&a, "f.txt", "1\n");
+        commit(&a, &["f.txt".into()], "c1", false).unwrap();
+        assert!(!snapshot(&a).unwrap().head_pushed);
+        push(&a, &noop).unwrap();
+        assert!(snapshot(&a).unwrap().head_pushed);
+        assert!(undo_last_commit(&a).is_err());
+    }
+
+    #[test]
+    fn stash_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = new_repo(tmp.path());
+        write(&root, "a.txt", "1\n");
+        commit(&root, &["a.txt".into()], "init", false).unwrap();
+        assert!(stash_save(&root).is_err(), "nothing to stash");
+
+        write(&root, "a.txt", "changed\n");
+        write(&root, "new.txt", "new\n");
+        stash_save(&root).unwrap();
+        let snap = snapshot(&root).unwrap();
+        assert!(snap.changes.is_empty(), "stash includes untracked files");
+        assert_eq!(snap.stashes.len(), 1);
+        assert!(!root.join("new.txt").exists());
+
+        stash_pop(&root, 0).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "changed\n");
+        assert!(root.join("new.txt").exists());
+        assert!(snapshot(&root).unwrap().stashes.is_empty());
+
+        stash_save(&root).unwrap();
+        stash_drop(&root, 0).unwrap();
+        let snap = snapshot(&root).unwrap();
+        assert!(snap.stashes.is_empty() && snap.changes.is_empty());
+    }
+
+    #[test]
+    fn clone_and_url_helpers() {
+        assert_eq!(
+            normalize_clone_url(" rust-lang/rust "),
+            "https://github.com/rust-lang/rust.git"
+        );
+        assert_eq!(normalize_clone_url("o/r.git"), "https://github.com/o/r.git");
+        assert_eq!(
+            normalize_clone_url("git@gitlab.example.com:team/app.git"),
+            "git@gitlab.example.com:team/app.git"
+        );
+        assert_eq!(
+            normalize_clone_url("https://x.com/a/b"),
+            "https://x.com/a/b"
+        );
+        assert_eq!(normalize_clone_url("/abs/path"), "/abs/path");
+        assert_eq!(repo_name_from_url("https://github.com/o/repo.git"), "repo");
+        assert_eq!(repo_name_from_url("git@github.com:o/repo.git"), "repo");
+        assert_eq!(repo_name_from_url("https://host/group/sub/proj/"), "proj");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = new_repo(&tmp.path().join("src"));
+        write(&src, "f.txt", "hi\n");
+        commit(&src, &["f.txt".into()], "init", false).unwrap();
+        let dest = tmp.path().join("out").join("copy");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let path = clone(src.to_str().unwrap(), &dest, &noop).unwrap();
+        assert_eq!(fs::read_to_string(path.join("f.txt")).unwrap(), "hi\n");
+        assert!(
+            clone(src.to_str().unwrap(), &dest, &noop).is_err(),
+            "non-empty destination"
+        );
     }
 }

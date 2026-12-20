@@ -6,12 +6,17 @@ GPU-rendered UI and all git work done off the UI thread.
 
 ![gitrust screenshot](docs/screenshot.png)
 
+![history view](docs/history.png)
+
 ## Features (MVP)
 
 - **Repositories**: add existing repos (folder picker, pasted path, or `gitrust <path>`), create new ones, switch between them. The list is remembered.
 - **Changes**: every changed file with a checkbox. Checked files go into the commit, unchecked ones stay local. Right-click a file to discard its changes or copy its path.
 - **Diff view**: HEAD → working tree, with line numbers. Long diffs scroll smoothly because only visible rows are drawn.
-- **Commit**: summary + description, `Ctrl/⌘ + Enter` to commit.
+- **Commit**: summary + description, `Ctrl/⌘ + Enter` to commit. **Amend** the last commit (message and/or files) and **Undo** it (changes go back to your working tree, message back in the commit box). Both are disabled once the commit is pushed.
+- **History**: commit list for the current branch (paged 500 at a time), with each commit's files and diffs. Right-click to copy a SHA.
+- **Stash**: stash all changes (including new files), then restore or discard from the sidebar.
+- **Clone**: from any URL, or type GitHub shorthand like `owner/repo`.
 - **Branches**: filterable list of local and remote branches, switch (a remote branch becomes a tracking local branch), create from the current branch.
 - **Sync**: one button that offers Publish / Pull / Push / Fetch based on ahead/behind counts, plus a separate Fetch.
 - Refreshes on window focus, every 10 s while focused, and on `F5` / `Ctrl+R`.
@@ -49,4 +54,4 @@ Linux needs the usual windowing libs at runtime (`libxkbcommon-x11`, Vulkan or G
 
 ## Not yet
 
-History view, partial (line/hunk) staging, stash, merge-conflict UI, clone from URL, GitHub PR integration.
+Partial (line/hunk) staging, merge-conflict UI, revert / cherry-pick, tags, GitHub sign-in and PR integration.

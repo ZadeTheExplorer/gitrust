@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use gitrust_core::accounts::Provider;
 use gitrust_core::git_ops::{self, commit, create_branch, init};
 use gitrust_core::state::AppState;
 use ratatui::Terminal;
@@ -319,6 +320,84 @@ fn repo_browser_import_and_clone_by_url() {
     assert_eq!(h.app.filtered_repos().len(), 1);
     let s = h.screen();
     assert!(s.contains("beta"), "{s}");
+}
+
+/// Sign in to a real (or mock) GitLab server, list projects and clone one
+/// over HTTPS with the account's token. Opt-in, because it needs a server:
+///
+/// ```sh
+/// GITRUST_TEST_GITLAB_HOST=gitlab.example.com GITRUST_TEST_GITLAB_TOKEN=glpat-… \
+///   cargo test -p gitrust-tui gitlab_sign_in -- --ignored
+/// ```
+#[test]
+#[ignore = "needs a GitLab server; see doc comment"]
+fn gitlab_sign_in_list_and_clone() {
+    let (Ok(host), Ok(token)) = (
+        std::env::var("GITRUST_TEST_GITLAB_HOST"),
+        std::env::var("GITRUST_TEST_GITLAB_TOKEN"),
+    ) else {
+        panic!("set GITRUST_TEST_GITLAB_HOST and GITRUST_TEST_GITLAB_TOKEN");
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    // SAFETY: opt-in test, run on its own.
+    unsafe {
+        std::env::set_var("GITRUST_CONFIG_DIR", tmp.path().join("cfg"));
+        // The env-var login is the one path that needs no OS keychain.
+        std::env::set_var("GITLAB_HOST", &host);
+        std::env::set_var("GITLAB_TOKEN", &token);
+    }
+    let state = AppState {
+        clone_root: Some(tmp.path().join("clones")),
+        ..Default::default()
+    };
+    let mut h = Harness::new(state);
+    h.app.start_in(tmp.path(), true);
+
+    h.click(|a| *a == Action::Settings);
+    h.click(|a| *a == Action::SignIn(Provider::GitLab));
+    h.typ(&format!("https://{host}/"));
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("sign-in", |a| {
+        a.status
+            .as_ref()
+            .is_some_and(|(m, _, _)| m.starts_with("Signed in"))
+    });
+    let s = h.screen();
+    assert!(s.contains("GitLab"), "{s}");
+    h.wait(
+        "account list",
+        |a| matches!(&a.modal, Some(Modal::Settings { accounts: Some(l) }) if !l.is_empty()),
+    );
+    assert!(h.screen().contains("token from environment variable"));
+
+    h.click(|a| *a == Action::ModalCancel);
+    h.click(|a| *a == Action::CloneFromAccount);
+    h.wait(
+        "accounts",
+        |a| matches!(&a.modal, Some(Modal::Remote { accounts, .. }) if !accounts.is_empty()),
+    );
+    // A GitHub login from env/gh may be listed too; pick the GitLab one.
+    if let Some(Modal::Remote { accounts, .. }) = &h.app.modal
+        && accounts.len() > 1
+    {
+        let i = accounts
+            .iter()
+            .position(|a| a.provider == Provider::GitLab)
+            .unwrap();
+        h.click(|a| *a == Action::PickAccount(i));
+    }
+    h.wait("projects", |a| !a.filtered_remote().is_empty());
+    let first = h.app.filtered_remote()[0].clone();
+    assert!(h.screen().contains(&first.full_name));
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("clone", |a| a.busy.is_none() && a.screen == Screen::Repo);
+    assert!(
+        tmp.path()
+            .join("clones")
+            .join(first.short_name())
+            .join(".git")
+            .exists()
+    );
 }
 
 /// Renders the buffer as HTML with colours (for README screenshots).

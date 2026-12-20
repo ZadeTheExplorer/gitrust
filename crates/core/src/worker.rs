@@ -8,6 +8,7 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
+use crate::accounts::{self, Account, AccountStatus, Provider, RemoteRepo, TokenSource};
 use crate::compare::{self, Comparison};
 use crate::git_ops::{self, CommitInfo, FileChange, FileDiff, Snapshot};
 
@@ -144,6 +145,20 @@ pub enum Job {
         url: String,
         dest: PathBuf,
     },
+    /// Saved accounts and where each one's token comes from.
+    Accounts,
+    /// `token: None` adopts an existing login (env var, gh/glab, keychain).
+    SignIn {
+        provider: Provider,
+        host: String,
+        token: Option<String>,
+    },
+    SignOut {
+        account: Account,
+    },
+    RemoteRepos {
+        account: Account,
+    },
 }
 
 pub enum Event {
@@ -184,6 +199,13 @@ pub enum Event {
         result: git_ops::Result<FileDiff>,
     },
     Cloned(git_ops::Result<PathBuf>),
+    Accounts(Vec<AccountStatus>),
+    SignedIn(accounts::Result<(Account, TokenSource)>),
+    SignedOut(accounts::Result<Account>),
+    RemoteRepos {
+        account: Account,
+        result: accounts::Result<Vec<RemoteRepo>>,
+    },
 }
 
 pub struct Worker {
@@ -327,6 +349,23 @@ impl Worker {
                     }
                     Job::Clone { url, dest } => {
                         send(Event::Cloned(git_ops::clone(&url, &dest, &progress)))
+                    }
+                    Job::Accounts => send(Event::Accounts(accounts::account_statuses())),
+                    Job::SignIn {
+                        provider,
+                        host,
+                        token,
+                    } => send(Event::SignedIn(accounts::sign_in(
+                        provider,
+                        &host,
+                        token.as_deref(),
+                    ))),
+                    Job::SignOut { account } => send(Event::SignedOut(
+                        accounts::sign_out(&account).map(|()| account),
+                    )),
+                    Job::RemoteRepos { account } => {
+                        let result = accounts::list_repos(&account);
+                        send(Event::RemoteRepos { account, result })
                     }
                 }
             })

@@ -9,6 +9,7 @@ use egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::theme;
+use gitrust_core::accounts::{Account, AccountStatus, Provider, RemoteRepo};
 use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot,
 };
@@ -56,11 +57,36 @@ struct HistoryState {
     diff_loading: bool,
 }
 
+mod accounts;
+
 #[derive(Default)]
 struct CloneDialog {
     open: bool,
     url: String,
     parent: String,
+    /// "From account" tab instead of "URL".
+    from_account: bool,
+}
+
+/// Sign-in window and the clone dialog's "From account" tab.
+#[derive(Default)]
+struct AccountsUi {
+    window_open: bool,
+    /// `None` until loaded.
+    list: Option<Vec<AccountStatus>>,
+    loading: bool,
+    gitlab: bool,
+    host: String,
+    token: String,
+    signing_in: bool,
+    error: Option<String>,
+    // Clone from account
+    current: usize,
+    repos_for: Option<Account>,
+    repos: Option<Result<Vec<RemoteRepo>, String>>,
+    filter: String,
+    ssh: bool,
+    selected: Option<String>,
 }
 
 enum Confirm {
@@ -109,6 +135,7 @@ pub struct GitrustApp {
     hist: HistoryState,
     amend: bool,
     clone: CloneDialog,
+    acct: AccountsUi,
 }
 
 impl GitrustApp {
@@ -154,6 +181,7 @@ impl GitrustApp {
                     .unwrap_or_default(),
                 ..Default::default()
             },
+            acct: AccountsUi::default(),
         };
         // Allow `gitrust <path>` to open/add a repository directly.
         if let Some(arg) = std::env::args().nth(1) {
@@ -456,6 +484,7 @@ impl GitrustApp {
                     match result {
                         Ok(path) => {
                             self.clone.open = false;
+                            self.acct.selected = None;
                             self.clone.url.clear();
                             self.notify("Cloned repository", false);
                             self.add_repo(path);
@@ -467,7 +496,15 @@ impl GitrustApp {
                     Ok(path) => self.add_repo(path),
                     Err(e) => self.notify(format!("Not a git repository: {e}"), true),
                 },
-                // Compare / log / clone are only requested by the TUI so far.
+                Event::Accounts(list) => self.on_accounts(list),
+                Event::SignedIn(result) => self.on_signed_in(result),
+                Event::SignedOut(result) => self.on_signed_out(result),
+                Event::RemoteRepos { account, result }
+                    if self.acct.repos_for.as_ref() == Some(&account) =>
+                {
+                    self.acct.repos = Some(result);
+                }
+                // Compare is only requested by the TUI so far.
                 _ => {}
             }
         }
@@ -565,6 +602,7 @@ impl GitrustApp {
         let mut remove_idx = None;
         let mut pick = None::<bool>;
         let mut open_clone = false;
+        let mut open_accounts = false;
         let resp = egui::Window::new("repos")
             .title_bar(false)
             .resizable(false)
@@ -611,6 +649,9 @@ impl GitrustApp {
                     if ui.button("Clone…").clicked() {
                         open_clone = true;
                     }
+                    if ui.button("Accounts…").clicked() {
+                        open_accounts = true;
+                    }
                 });
                 ui.horizontal(|ui| {
                     let r = ui.add(
@@ -644,7 +685,11 @@ impl GitrustApp {
             }
         }
         if open_clone {
-            self.clone.open = true;
+            self.open_clone();
+            self.popup = Popup::None;
+        }
+        if open_accounts {
+            self.open_accounts_window();
             self.popup = Popup::None;
         }
         if let Some(init) = pick {
@@ -1113,7 +1158,13 @@ impl GitrustApp {
                 .add(egui::Button::new("Clone a repository…").min_size(vec2(260.0, 34.0)))
                 .clicked()
             {
-                self.clone.open = true;
+                self.open_clone();
+            }
+            if ui
+                .add(egui::Button::new("Sign in to GitHub or GitLab…").min_size(vec2(260.0, 34.0)))
+                .clicked()
+            {
+                self.open_accounts_window();
             }
             ui.add_space(8.0);
             ui.label(
@@ -1224,7 +1275,13 @@ impl GitrustApp {
         let mut close = false;
         let mut start = None;
         let mut pick = false;
-        let url = git_ops::normalize_clone_url(&self.clone.url);
+        let mut load_repos = false;
+        let mut picked_url: Option<(String, bool)> = None;
+        let url = if self.clone.from_account {
+            self.selected_account_clone_url().unwrap_or_default()
+        } else {
+            git_ops::normalize_clone_url(&self.clone.url)
+        };
         let name = git_ops::repo_name_from_url(&url);
         let dest = PathBuf::from(self.clone.parent.trim()).join(&name);
         let cloning = self.busy == Some(Op::Clone);
@@ -1233,13 +1290,35 @@ impl GitrustApp {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.label("Repository URL or GitHub owner/name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.clone.url)
-                        .hint_text("owner/repo  or  https://github.com/owner/repo.git")
-                        .desired_width(f32::INFINITY),
-                );
+                ui.set_width(560.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(!self.clone.from_account, "URL")
+                        .clicked()
+                    {
+                        self.clone.from_account = false;
+                    }
+                    if ui
+                        .selectable_label(self.clone.from_account, "From account")
+                        .clicked()
+                    {
+                        self.clone.from_account = true;
+                        load_repos = true;
+                    }
+                });
+                ui.separator();
+                if self.clone.from_account {
+                    if let Some(u) = self.account_repo_picker(ui) {
+                        picked_url = Some(u);
+                    }
+                } else {
+                    ui.label("Repository URL or GitHub owner/name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.clone.url)
+                            .hint_text("owner/repo  or  https://github.com/owner/repo.git")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
                 ui.add_space(4.0);
                 ui.label("Local folder");
                 ui.horizontal(|ui| {
@@ -1283,6 +1362,18 @@ impl GitrustApp {
             });
         if pick && let Some(p) = rfd::FileDialog::new().pick_folder() {
             self.clone.parent = p.display().to_string();
+        }
+        if load_repos {
+            self.ensure_account_repos();
+        }
+        // Double-click on a repo in the list clones it right away.
+        if let Some((u, true)) = picked_url
+            && self.busy.is_none()
+            && !self.clone.parent.trim().is_empty()
+        {
+            let dest =
+                PathBuf::from(self.clone.parent.trim()).join(git_ops::repo_name_from_url(&u));
+            start = Some((u, dest));
         }
         if let Some((url, dest)) = start {
             self.start_op(Op::Clone, Job::Clone { url, dest });
@@ -1643,6 +1734,7 @@ impl eframe::App for GitrustApp {
         }
         self.confirm_dialog(&ctx);
         self.clone_dialog(&ctx);
+        self.accounts_window(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

@@ -25,7 +25,8 @@ GPU-rendered UI and all git work done off the UI thread.
 - **Commit**: summary + description, `Ctrl/⌘ + Enter` to commit. **Amend** the last commit (message and/or files) and **Undo** it (changes go back to your working tree, message back in the commit box). Both are disabled once the commit is pushed.
 - **History**: commit list for the current branch (paged 500 at a time), with each commit's files and diffs. Right-click to copy a SHA.
 - **Stash**: stash all changes (including new files), then restore or discard from the sidebar.
-- **Clone**: from any URL, or type GitHub shorthand like `owner/repo`.
+- **Clone**: from any URL, type GitHub shorthand like `owner/repo`, or pick from your repositories on a signed-in account ("From account" tab).
+- **Accounts**: sign in to GitHub and to GitLab (gitlab.com or a self-hosted server) from the Accounts window. See [Accounts and sign-in](#accounts-and-sign-in).
 - **Branches**: filterable list of local and remote branches, switch (a remote branch becomes a tracking local branch), create from the current branch.
 - **Sync**: one button that offers Publish / Pull / Push / Fetch based on ahead/behind counts, plus a separate Fetch.
 - Refreshes on window focus, every 10 s while focused, and on `F5` / `Ctrl+R`.
@@ -63,7 +64,7 @@ Cargo workspace:
 
 | Path | Purpose |
 | --- | --- |
-| `crates/core` (`gitrust-core`) | No UI code. `git_ops.rs` (status, diff, commit, branches, fetch/pull/push), `compare.rs` (branch comparison, log), `clone.rs` (clone, folder import), `ide.rs` (editor launch), `state.rs` (TUI settings file), `github.rs` (token lookup + repo list, `github` feature), `worker.rs` (background jobs) |
+| `crates/core` (`gitrust-core`) | No UI code. `git_ops.rs` (status, diff, commit, branches, fetch/pull/push), `compare.rs` (branch comparison, log), `clone.rs` (clone, folder import), `ide.rs` (editor launch), `state.rs` (TUI settings file), `accounts.rs` (GitHub/GitLab sign-in, token lookup, repo list, HTTPS token for git), `worker.rs` (background jobs) |
 | `crates/gui` (`gitrust`) | Desktop app: `app.rs` UI, `theme.rs` "Ember" theme |
 | `crates/tui` (`gitrust-tui`) | Terminal app: `app.rs` state + input, `ui.rs` rendering + click regions, `tests.rs` end-to-end click tests |
 
@@ -82,7 +83,7 @@ gitrust-tui --repos    # start in the repository browser
 **Everything is clickable**: buttons, tabs, list rows, checkboxes. The wheel scrolls lists and diffs, double-click opens/checks out, and every action also has a key (`?` shows them).
 
 - **Open from any folder.** Inside a repo (or any subfolder) it opens that repo. Elsewhere it asks: open your last repo, go to the repo browser, or `git init` here. Tick "Remember my choice" to skip the question next time (change it in Settings).
-- **Repo browser**: your repos, most recently opened first, with a filter. Add an existing repo, **import a whole folder** (finds every repo up to 4 levels deep), **clone by URL** (GitHub, GitLab, anything), or **clone from GitHub** from a filterable list of your repos (HTTPS or SSH).
+- **Repo browser**: your repos, most recently opened first, with a filter. Add an existing repo, **import a whole folder** (finds every repo up to 4 levels deep), **clone by URL** (GitHub, GitLab, anything), or **clone from account** from a filterable list of your GitHub or GitLab repos (HTTPS or SSH, Shift+Tab switches account). Sign in from Settings.
 - **Changes**: tick which files go into the commit, see the diff, write a summary, commit.
 - **Branches**: check out (double-click), create, or "Compare with current".
 - **Compare**: pick any base and compare ref (branch, remote branch, tag, sha), swap them, and see commits ahead/behind, files changed with `+/−` line counts and a size bar, and the diff of each file. Uses the merge base like a pull request does, so changes that only landed on the base don't show up as removals.
@@ -93,9 +94,27 @@ gitrust-tui --repos    # start in the repository browser
 
 gitrust stores **no passwords or tokens in its own files**.
 
-- **git auth** (clone/fetch/pull/push): ssh-agent, your `~/.ssh` keys, and your git credential helper (e.g. Git Credential Manager, `gh auth setup-git`). If libgit2 can't authenticate, the operation is retried with your `git` CLI, so anything that works in your terminal works here.
-- **GitHub API token** (only used to list your repos for "Clone from GitHub"): taken from `GITHUB_TOKEN`/`GH_TOKEN`, else `gh auth token`, else the **OS keychain** (macOS Keychain, Windows Credential Manager, Secret Service on Linux). You can save or remove a keychain token in Settings.
+- **git auth** (clone/fetch/pull/push): ssh-agent, your `~/.ssh` keys, your git credential helper (e.g. Git Credential Manager, `gh auth setup-git`), and then the token of a signed-in account for that server (HTTPS only). If libgit2 can't authenticate, the operation is retried with your `git` CLI, so anything that works in your terminal works here.
+- **Account tokens**: see below. They live in the OS keychain or come from env vars / the gh and glab CLIs.
 - The settings file (`~/.config/gitrust/tui-state.json` on Linux, the platform config dir elsewhere; override with `GITRUST_CONFIG_DIR`) only holds repo paths, the last repo, and preferences.
+
+### Accounts and sign-in
+
+Both apps sign in to **GitHub** (github.com) and **GitLab** (gitlab.com or a self-hosted server such as `gitlab.example.com`, `gitlab.example.com:8443` or `example.com/gitlab`). Signing in lets you list and clone your repositories, and lets HTTPS pull/push use the account's token when ssh-agent and your credential helper have nothing.
+
+Sign-in uses a **personal access token**, checked against the server before it's saved:
+
+| | Token lookup, first hit wins | Scopes |
+|---|---|---|
+| GitHub | `GITHUB_TOKEN` / `GH_TOKEN`, `gh auth token`, OS keychain (`gitrust` / `github.com`) | classic `repo`, or fine-grained Contents read/write + Metadata read |
+| GitLab | `GITLAB_TOKEN` (when `GITLAB_HOST` matches, or gitlab.com if unset), `glab config get token --host <host>`, OS keychain (`gitrust` / `<host>`) | `read_api`, `read_repository`, `write_repository` |
+
+- "Use gh / glab" adopts an existing CLI or env-var login without pasting anything.
+- The account list (`accounts.json` in the config folder: provider, host, username) holds no secrets and is shared by the desktop app and the TUI.
+- Requests go over HTTPS only and trust your **OS certificate store**, so a company GitLab signed by an internal CA works once that CA is installed system-wide.
+- No OS keychain (e.g. headless Linux without Secret Service): use `GITLAB_TOKEN`/`GITLAB_HOST`, `GITHUB_TOKEN`, or the gh/glab CLIs instead. gitrust won't fall back to a file.
+- Sign out removes the account and gitrust's keychain entry. Logins owned by env vars or gh/glab stay until you remove them there.
+- Browser (OAuth) sign-in isn't supported: it needs an OAuth app registered per server.
 
 Why not SQLite for credentials: a token in a local database file is readable by any process running as you and ends up in backups. Encrypting it means storing the key somewhere, which brings you back to the keychain anyway.
 

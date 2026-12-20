@@ -5,11 +5,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gitrust_core::compare::Comparison;
+use gitrust_core::conflicts::{ConflictKind, ConflictState};
 use gitrust_core::git_ops::CommitInfo;
 use gitrust_core::git_ops::{FileDiff, LineKind};
 use gitrust_core::github::TokenSource;
 use gitrust_core::ide;
 use gitrust_core::partial::{Check, Selection};
+use gitrust_core::rebase::Action as PlanAction;
 use gitrust_core::state::{NoRepoAction, default_path};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -819,11 +821,137 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         );
         return;
     }
+    let body = match app.snapshot.as_ref().and_then(|s| s.in_progress.clone()) {
+        Some(state) => {
+            let h = (state.files.len().min(6) as u16 + 3).min(body.height / 2);
+            let [bar, rest] =
+                Layout::vertical([Constraint::Length(h), Constraint::Min(1)]).areas(body);
+            draw_conflicts(f, cx, bar, app, &state);
+            rest
+        }
+        None => body,
+    };
     match app.tab {
         Tab::Changes => draw_changes(f, cx, body, app),
         Tab::Branches => draw_branches(f, cx, body, app),
         Tab::Compare => draw_compare(f, cx, body, app),
         Tab::History => draw_history(f, cx, body, app),
+    }
+}
+
+/// Merge / rebase / cherry-pick stopped: conflicted files (click to open in
+/// the IDE), Continue and Abort. Shown above every tab.
+fn draw_conflicts(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App, state: &ConflictState) {
+    let unresolved = state.unresolved();
+    let title = if state.files.is_empty() {
+        format!(" {} paused ", state.op.label())
+    } else if unresolved == 0 {
+        format!(" {}: all conflicts resolved ", state.op.label())
+    } else {
+        format!(" {}: {unresolved} conflicted file(s) ", state.op.label())
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::CONFLICT))
+        .title(Line::styled(
+            title,
+            Style::default()
+                .fg(theme::CONFLICT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    let idle = app.busy.is_none();
+    let x = cx.buttons(
+        f,
+        row(inner, 0),
+        &[
+            (
+                "Continue F6",
+                Action::ContinueOp,
+                if idle && unresolved == 0 {
+                    Btn::Primary
+                } else {
+                    Btn::Disabled
+                },
+            ),
+            (
+                "Abort… F7",
+                Action::AbortOp,
+                if idle { Btn::Normal } else { Btn::Disabled },
+            ),
+        ],
+        false,
+    );
+    let hint = if unresolved > 0 {
+        "Click a file to open it in your editor, fix and save, then Continue."
+    } else {
+        "Ready: Continue stages the resolved files and carries on."
+    };
+    let r = row(inner, 0);
+    if x + 2 < r.x + r.width {
+        f.render_widget(
+            Paragraph::new(Span::styled(hint, theme::dim())),
+            Rect::new(x + 1, r.y, r.x + r.width - x - 1, 1),
+        );
+    }
+    let max_rows = inner.height.saturating_sub(1) as usize;
+    for (i, file) in state.files.iter().enumerate().take(max_rows) {
+        let r = row(inner, i as u16 + 1);
+        let (mark, style) = if file.resolved {
+            ("✔ ", Style::default().fg(theme::ADDED))
+        } else {
+            ("! ", Style::default().fg(theme::CONFLICT))
+        };
+        let more = if i + 1 == max_rows && state.files.len() > max_rows {
+            format!(
+                "   …and {} more (Changes tab)",
+                state.files.len() - max_rows
+            )
+        } else {
+            String::new()
+        };
+        let bg = if cx.hovered(r) {
+            theme::SURFACE
+        } else {
+            theme::BG
+        };
+        let kind = if file.kind == ConflictKind::DeletedByOne {
+            "  (deleted on one side)"
+        } else {
+            ""
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(mark, style.add_modifier(Modifier::BOLD)),
+                Span::raw(truncate(&file.path, (r.width as usize).saturating_sub(60))),
+                Span::styled(kind, theme::dim()),
+                Span::styled("  open in editor", theme::dim()),
+                Span::styled(more, theme::dim()),
+            ]))
+            .style(Style::default().bg(bg)),
+            r,
+        );
+        cx.hit(r, Action::OpenConflict(i));
+        if !file.resolved {
+            let label = "Mark resolved";
+            let bw = label.chars().count() as u16 + 2;
+            if r.width > bw + 30 {
+                cx.button(
+                    f,
+                    r.x + r.width - bw,
+                    r.y,
+                    r.x + r.width,
+                    label,
+                    Action::MarkResolved(i),
+                    if idle { Btn::Normal } else { Btn::Disabled },
+                );
+            }
+        }
     }
 }
 
@@ -1521,6 +1649,24 @@ fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let block = pane(Line::styled(" History ", theme::accent()), commits_active);
     let inner = block.inner(left);
     f.render_widget(block, left);
+    // "Edit commits" button on the pane's top border.
+    let can_edit = app.busy.is_none()
+        && app.snapshot.as_ref().is_some_and(|s| {
+            s.head_branch.is_some() && s.state_note.is_none() && s.head_oid.is_some()
+        });
+    let label = "Squash/reorder/edit… i";
+    let bw = label.chars().count() as u16 + 2;
+    if left.width > bw + 14 {
+        cx.button(
+            f,
+            left.x + left.width - bw - 2,
+            left.y,
+            left.x + left.width - 1,
+            label,
+            Action::OpenRewrite,
+            if can_edit { Btn::Normal } else { Btn::Disabled },
+        );
+    }
     let commits = match &app.history {
         None => {
             f.render_widget(
@@ -2319,8 +2465,9 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 );
             }
         }
+        Modal::Rewrite => draw_rewrite(f, cx, area, app),
         Modal::Help => {
-            let b = centered(area, 78, 35);
+            let b = centered(area, 78, 37);
             let inner = modal_box(f, b, "gitrust TUI: mouse and keys");
             let k = |key: &str, what: &str| {
                 Line::from(vec![
@@ -2354,6 +2501,14 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                     "stash all changes / list stashes (restore, discard)",
                 ),
                 k("← → h l", "History: move between commits and their files"),
+                k(
+                    "i",
+                    "History: squash, reorder, reword or drop unpushed commits",
+                ),
+                k(
+                    "F6  F7",
+                    "continue / abort a merge or rebase stopped on conflicts",
+                ),
                 k("f  p  P", "fetch, pull, push"),
                 k("r  F5", "refresh"),
                 k("e  /  E", "open selected file / repo in your IDE"),
@@ -2386,5 +2541,218 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 false,
             );
         }
+    }
+}
+
+/// The "squash, reorder or edit commits" modal. Oldest commit first, the
+/// order git applies them in; each row has its own action buttons.
+fn draw_rewrite(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
+    let n = app.rewrite.plan.as_ref().map_or(0, |p| p.items.len()) as u16;
+    let b = centered(area, 100, (n + 9).clamp(12, 34));
+    let inner = modal_box(f, b, "Squash, reorder or edit commits");
+    let footer = row(inner, inner.height.saturating_sub(1));
+    if app.rewrite.loading {
+        f.render_widget(
+            Paragraph::new(Line::styled("Loading…", theme::dim())),
+            inner,
+        );
+        return;
+    }
+    if let Some(e) = &app.rewrite.error {
+        f.render_widget(
+            Paragraph::new(Line::styled(clean(e), theme::error())),
+            inner,
+        );
+        cx.buttons(
+            f,
+            footer,
+            &[("Close", Action::ModalCancel, Btn::Primary)],
+            false,
+        );
+        return;
+    }
+    let Some(plan) = app.rewrite.plan.clone() else {
+        return;
+    };
+    let changed = app.rewrite.changed();
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::styled(
+                format!(
+                    "{} unpushed commit(s) on {}, oldest first. Squash folds into the kept commit above. Loaded in {} ms.",
+                    plan.items.len(),
+                    clean(&plan.branch),
+                    plan.load_ms
+                ),
+                theme::dim(),
+            ),
+            Line::styled(
+                plan.limit_note.clone().unwrap_or_default(),
+                Style::default().fg(theme::MODIFIED),
+            ),
+        ]),
+        Rect { height: 2, ..inner },
+    );
+    let list_area = Rect {
+        y: inner.y + 2,
+        height: inner.height.saturating_sub(5),
+        ..inner
+    };
+    if plan.items.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                "Nothing to edit: no unpushed commits",
+                theme::dim(),
+            )),
+            list_area,
+        );
+    }
+    // Rows are drawn by hand (not `list`) because each has buttons.
+    let rows = list_area.height as usize;
+    let mut sel = app.modal_sel;
+    sel.clamp(plan.items.len());
+    if sel.follow {
+        if sel.selected < sel.offset {
+            sel.offset = sel.selected;
+        } else if rows > 0 && sel.selected >= sel.offset + rows {
+            sel.offset = sel.selected + 1 - rows;
+        }
+        sel.follow = false;
+    }
+    sel.offset = sel.offset.min(plan.items.len().saturating_sub(rows.max(1)));
+    app.modal_sel = sel;
+    cx.scroll(list_area, ScrollId::List(ListId::Modal));
+    let reword = app.rewrite.reword.clone();
+    for (vis, (i, item)) in plan
+        .items
+        .iter()
+        .enumerate()
+        .skip(sel.offset)
+        .take(rows)
+        .enumerate()
+    {
+        let r = row(list_area, vis as u16);
+        let selected = i == sel.selected;
+        if selected {
+            f.render_widget(
+                Block::default().style(Style::default().bg(theme::SURFACE_HI)),
+                r,
+            );
+        }
+        cx.hit(r, Action::Select(ListId::Modal, i));
+        let mut x = r.x;
+        let max_x = r.x + r.width;
+        for a in [PlanAction::Pick, PlanAction::Squash, PlanAction::Drop] {
+            let kind = if item.action == a {
+                Btn::Active
+            } else {
+                Btn::Normal
+            };
+            x += cx.button(f, x, r.y, max_x, a.label(), Action::RewriteSet(i, a), kind) + 1;
+        }
+        x += cx.button(
+            f,
+            x,
+            r.y,
+            max_x,
+            "↑",
+            Action::RewriteMove(i, true),
+            if i > 0 { Btn::Normal } else { Btn::Disabled },
+        ) + 1;
+        x += cx.button(
+            f,
+            x,
+            r.y,
+            max_x,
+            "↓",
+            Action::RewriteMove(i, false),
+            if i + 1 < plan.items.len() {
+                Btn::Normal
+            } else {
+                Btn::Disabled
+            },
+        ) + 2;
+        if x >= max_x {
+            continue;
+        }
+        let rest = Rect::new(x, r.y, max_x - x, 1);
+        if let Some((ri, input)) = &reword
+            && *ri == i
+        {
+            input_field(f, cx, rest, input, "Commit summary", true, false, None);
+            continue;
+        }
+        let mut style = Style::default().fg(theme::TEXT);
+        if item.action != PlanAction::Pick {
+            style = theme::dim();
+        }
+        if item.action == PlanAction::Drop {
+            style = style.add_modifier(Modifier::CROSSED_OUT);
+        }
+        if item.action == PlanAction::Pick && item.message != item.original {
+            style = theme::accent();
+        }
+        let w = rest.width as usize;
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{} ", item.short_id()), theme::dim()),
+                Span::styled(
+                    truncate_end(&clean(item.summary()), w.saturating_sub(8)),
+                    style,
+                ),
+            ])),
+            rest,
+        );
+    }
+    let invalid = plan.validate().err();
+    let note = match &invalid {
+        Some(e) => Line::styled(clean(e), theme::error()),
+        None => Line::styled(
+            "Rewrites these commits. Uncommitted changes are stashed and put back.",
+            theme::dim(),
+        ),
+    };
+    f.render_widget(
+        Paragraph::new(note),
+        row(inner, inner.height.saturating_sub(2)),
+    );
+    let can_apply = changed && invalid.is_none() && app.busy.is_none();
+    let x = cx.buttons(
+        f,
+        footer,
+        &[
+            (
+                if app.busy.is_some() {
+                    "Rewriting…"
+                } else {
+                    "Apply"
+                },
+                Action::RewriteApply,
+                if can_apply {
+                    Btn::Primary
+                } else {
+                    Btn::Disabled
+                },
+            ),
+            (
+                "Reset",
+                Action::RewriteReset,
+                if changed { Btn::Normal } else { Btn::Disabled },
+            ),
+            ("Cancel", Action::ModalCancel, Btn::Normal),
+        ],
+        false,
+    );
+    let hint = if reword.is_some() {
+        "Enter save · Esc cancel"
+    } else {
+        "p s d pick/squash/drop · J K or Shift+↑↓ move · r or double-click reword · Enter apply"
+    };
+    let hw = hint.chars().count() as u16;
+    if footer.x + footer.width > x + hw + 1 {
+        f.render_widget(
+            Paragraph::new(Span::styled(hint, theme::dim())),
+            Rect::new(footer.x + footer.width - hw, footer.y, hw, 1),
+        );
     }
 }

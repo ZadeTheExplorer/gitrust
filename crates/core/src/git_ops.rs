@@ -76,6 +76,8 @@ pub struct Snapshot {
     /// Full message of the HEAD commit (for amend / undo prefill).
     pub head_message: Option<String>,
     pub stashes: Vec<StashInfo>,
+    /// A merge / rebase / cherry-pick / revert that stopped half-way.
+    pub in_progress: Option<crate::conflicts::ConflictState>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,16 +221,13 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
         Err(e) => return Err(err(e)),
     }
 
+    snap.in_progress = crate::conflicts::conflict_state_of(&repo);
     snap.state_note = match repo.state() {
         git2::RepositoryState::Clean => None,
-        git2::RepositoryState::Merge => {
-            Some("Merge in progress — resolve conflicts, then commit".into())
-        }
-        git2::RepositoryState::Rebase
-        | git2::RepositoryState::RebaseInteractive
-        | git2::RepositoryState::RebaseMerge => {
-            Some("Rebase in progress (finish it in a terminal)".into())
-        }
+        _ if snap.in_progress.is_some() => snap
+            .in_progress
+            .as_ref()
+            .map(|c| format!("{} in progress", c.op.label())),
         other => Some(format!("Repository state: {other:?}")),
     };
 
@@ -782,9 +781,18 @@ pub(crate) fn should_fallback(e: &git2::Error) -> bool {
 }
 
 pub(crate) fn git_cli(repo_path: &Path, args: &[&str]) -> Result<String> {
+    git_cli_env(repo_path, args, &[])
+}
+
+/// Runs the user's `git` with extra environment variables. Returns stderr
+/// on success (git reports progress there) and stderr/stdout on failure.
+pub(crate) fn git_cli_env(repo_path: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_path).args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -797,7 +805,10 @@ pub(crate) fn git_cli(repo_path: &Path, args: &[&str]) -> Result<String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stderr).trim().to_string())
     } else {
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if msg.is_empty() {
+            msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
         Err(if msg.is_empty() {
             "git command failed".into()
         } else {

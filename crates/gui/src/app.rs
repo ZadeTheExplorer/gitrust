@@ -17,6 +17,7 @@ use gitrust_core::git_ops::{
 use gitrust_core::ide;
 use gitrust_core::partial::{Check, Reload, Selection};
 use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
+use gitrust_core::text::{plural, split_path};
 use gitrust_core::worker::{Event, Job, Op, Worker};
 
 const STORAGE_KEY: &str = "gitrust-state";
@@ -573,6 +574,8 @@ impl GitrustApp {
                 &repo_label,
                 260.0,
                 self.popup == Popup::Repos,
+                true,
+                theme::TEXT,
             )
             .clicked()
             {
@@ -592,6 +595,8 @@ impl GitrustApp {
                 &branch_label,
                 240.0,
                 self.popup == Popup::Branches,
+                true,
+                theme::TEXT,
             )
             .clicked()
             {
@@ -613,7 +618,12 @@ impl GitrustApp {
             } else {
                 label
             };
-            let resp = toolbar_button(ui, caption, &label, 240.0, false);
+            let tone = match action {
+                None => theme::TEXT_DIM,
+                Some(Op::Push) => theme::ACCENT,
+                _ => theme::TEXT,
+            };
+            let resp = toolbar_button(ui, caption, &label, 240.0, false, false, tone);
             if resp.clicked()
                 && !busy_net
                 && self.busy.is_none()
@@ -1015,9 +1025,9 @@ impl GitrustApp {
                 }
                 if can_amend && !self.amend {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Last commit:").small().color(theme::TEXT_DIM));
-                        let short: String = head_summary.chars().take(28).collect();
-                        ui.label(RichText::new(short).small()).on_hover_text(&head_summary);
+                        ui.label(RichText::new("Last commit").small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new(clip(&head_summary, 30)).small())
+                            .on_hover_text(&head_summary);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add_enabled(self.busy.is_none(), egui::Button::new("Undo").small())
@@ -1061,12 +1071,12 @@ impl GitrustApp {
                     && self.busy.is_none();
                 let text = if self.amend {
                     if included > 0 {
-                        format!("Amend last commit (+{included} file(s))")
+                        format!("Amend last commit (+{})", plural(included, "file"))
                     } else {
                         "Amend last commit".to_string()
                     }
                 } else {
-                    format!("Commit {included} file(s) to {branch}")
+                    format!("Commit {} to {branch}", plural(included, "file"))
                 };
                 let label = RichText::new(text).strong().color(if can_commit {
                     Color32::BLACK
@@ -1078,9 +1088,17 @@ impl GitrustApp {
                     .min_size(vec2(ui.available_width(), 32.0));
                 let shortcut =
                     ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter)) && can_commit;
+                let why_not = if self.busy.is_some() {
+                    "Wait for the current operation to finish"
+                } else if self.summary.trim().is_empty() {
+                    "Write a summary first"
+                } else {
+                    "Check at least one file to commit"
+                };
                 if ui
                     .add_enabled(can_commit, btn)
                     .on_hover_text("Ctrl/⌘ + Enter")
+                    .on_disabled_hover_text(why_not)
                     .clicked()
                     || shortcut
                 {
@@ -1106,20 +1124,29 @@ impl GitrustApp {
         let mut stash_clicked = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let mut all = all_state == Check::All;
-            if ui
-                .add(egui::Checkbox::new(&mut all, "").indeterminate(all_state == Check::Partial))
-                .changed()
+            // Same painted tri-state box as the rows, lined up with them.
+            let (cb, resp) = ui.allocate_exact_size(vec2(26.0, 20.0), Sense::click());
+            paint_check(
+                ui.painter(),
+                egui::Rect::from_center_size(
+                    egui::pos2(cb.left() + 16.0, cb.center().y),
+                    vec2(14.0, 14.0),
+                ),
+                all_state,
+            );
+            if resp
+                .on_hover_text("Include or leave out every file")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
             {
                 self.sel.toggle_all(&snap.changes);
             }
-            ui.label(
-                RichText::new(format!(
-                    "{total} changed file{}",
-                    if total == 1 { "" } else { "s" }
-                ))
-                .strong(),
-            );
+            let summary = if included == total {
+                plural(total, "changed file")
+            } else {
+                format!("{included} of {}", plural(total, "changed file"))
+            };
+            ui.label(RichText::new(summary).font(theme::semibold(theme::SIZE_BODY)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if total > 0
                     && ui
@@ -1144,7 +1171,12 @@ impl GitrustApp {
         if total == 0 {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No local changes").color(theme::TEXT_DIM));
+                ui.label(RichText::new("No local changes").font(theme::semibold(theme::SIZE_BODY)));
+                ui.label(
+                    RichText::new("Edit files in this repository and they show up here.")
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
             });
             return;
         }
@@ -1163,61 +1195,14 @@ impl GitrustApp {
                     let selected = self.selected_file.as_deref() == Some(change.path.as_str());
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                    let painter = ui.painter_at(rect);
-                    if selected {
-                        painter.rect_filled(rect, 3.0, theme::SURFACE_HI);
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
-                            0.0,
-                            theme::ACCENT,
-                        );
-                    } else if resp.hovered() {
-                        painter.rect_filled(rect, 3.0, theme::SURFACE);
-                    }
-                    // Checkbox area.
-                    let cb_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.left() + 16.0, rect.center().y),
-                        vec2(14.0, 14.0),
-                    );
-                    paint_check(&painter, cb_rect, self.sel.file(&change.path));
-                    // Path: dir dim, filename bright.
-                    let (dir, file) = match change.path.rfind('/') {
-                        Some(i) => (&change.path[..=i], &change.path[i + 1..]),
-                        None => ("", change.path.as_str()),
-                    };
-                    let font = FontId::proportional(13.5);
-                    let mut x = rect.left() + 32.0;
-                    let y = rect.center().y;
-                    let r1 = painter.text(
-                        egui::pos2(x, y),
-                        Align2::LEFT_CENTER,
-                        file,
-                        font.clone(),
-                        theme::TEXT,
-                    );
-                    x = r1.right() + 6.0;
-                    if !dir.is_empty() {
-                        painter.text(
-                            egui::pos2(x, y),
-                            Align2::LEFT_CENTER,
-                            dir,
-                            FontId::proportional(12.0),
-                            theme::TEXT_DIM,
-                        );
-                    }
-                    // Status badge on the right.
-                    let color = kind_color(change.kind);
-                    let badge = egui::Rect::from_center_size(
-                        egui::pos2(rect.right() - 16.0, y),
-                        vec2(18.0, 16.0),
-                    );
-                    painter.rect_filled(badge, 3.0, theme::BG);
-                    painter.text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        change.kind.letter(),
-                        FontId::monospace(11.0),
-                        color,
+                    paint_file_row(
+                        &ui.painter_at(rect),
+                        rect,
+                        &change.path,
+                        change.kind,
+                        selected,
+                        resp.hovered(),
+                        Some(self.sel.file(&change.path)),
                     );
 
                     if resp.clicked() {
@@ -1559,11 +1544,9 @@ impl GitrustApp {
         ui.columns(2, |cols| {
             for (col, tab, label) in [(0, Tab::Changes, "Changes"), (1, Tab::History, "History")] {
                 let sel = self.tab == tab;
-                let text = RichText::new(label).strong().color(if sel {
-                    theme::ACCENT
-                } else {
-                    theme::TEXT_DIM
-                });
+                let text = RichText::new(label)
+                    .font(theme::semibold(theme::SIZE_BODY))
+                    .color(if sel { theme::TEXT } else { theme::TEXT_DIM });
                 let r = cols[col].add_sized(
                     vec2(cols[col].available_width(), 28.0),
                     egui::Button::new(text).fill(if sel {
@@ -1657,9 +1640,9 @@ impl GitrustApp {
                     if selected {
                         painter.rect_filled(rect, 3.0, theme::SURFACE_HI);
                         painter.rect_filled(
-                            egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                            egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
                             0.0,
-                            theme::ACCENT,
+                            theme::TEXT,
                         );
                     } else if resp.hovered() {
                         painter.rect_filled(rect, 3.0, theme::SURFACE);
@@ -1674,20 +1657,27 @@ impl GitrustApp {
                         egui::pos2(x, rect.top() + 15.0),
                         Align2::LEFT_CENTER,
                         clip(&c.summary, max_chars),
-                        FontId::proportional(13.5),
+                        FontId::proportional(theme::SIZE_BODY),
                         theme::TEXT,
                     );
-                    let mut meta = format!("{} · {}", c.author, relative_time(c.time));
-                    if idx == 0 && head_unpushed {
-                        meta.push_str("  ·  not pushed");
-                    }
-                    painter.text(
+                    let meta = format!("{}, {}", c.author, relative_time(c.time));
+                    let m = painter.text(
                         egui::pos2(x, rect.top() + 33.0),
                         Align2::LEFT_CENTER,
-                        clip(&meta, max_chars + 6),
-                        FontId::proportional(11.5),
+                        clip(&meta, max_chars),
+                        FontId::proportional(theme::SIZE_META),
                         theme::TEXT_DIM,
                     );
+                    // Amber = local work that hasn't been pushed yet.
+                    if idx == 0 && head_unpushed {
+                        painter.text(
+                            egui::pos2(m.right() + 10.0, m.center().y),
+                            Align2::LEFT_CENTER,
+                            "Not pushed",
+                            FontId::proportional(theme::SIZE_META),
+                            theme::ACCENT,
+                        );
+                    }
                     if resp.clicked() && !selected {
                         clicked = Some(c.id.clone());
                     }
@@ -1752,7 +1742,7 @@ impl GitrustApp {
                 } else if unresolved == 0 {
                     format!("{}: all conflicts resolved", state.op.label())
                 } else {
-                    format!("{}: {unresolved} conflicted file(s)", state.op.label())
+                    format!("{}: {}", state.op.label(), plural(unresolved, "conflicted file"))
                 };
                 ui.label(RichText::new(title).strong().color(theme::CONFLICT));
                 if unresolved > 0 {
@@ -1859,8 +1849,8 @@ impl GitrustApp {
                 };
                 ui.label(
                     RichText::new(format!(
-                        "{} unpushed commit(s) on {}, oldest first. Squash folds into the kept commit above. Loaded in {} ms.",
-                        plan.items.len(),
+                        "{} on {}, oldest first. Squash folds into the kept commit above. Loaded in {} ms.",
+                        plural(plan.items.len(), "unpushed commit"),
                         plan.branch,
                         plan.load_ms
                     ))
@@ -1997,7 +1987,7 @@ impl GitrustApp {
         };
 
         // Header: summary, body, author, date, SHA.
-        ui.label(RichText::new(&c.summary).size(16.0).strong());
+        ui.label(RichText::new(&c.summary).font(theme::semibold(theme::SIZE_TITLE)));
         let body = c.message.split_once('\n').map(|x| x.1.trim()).unwrap_or("");
         if !body.is_empty() {
             ui.label(RichText::new(body).color(theme::TEXT_DIM));
@@ -2009,7 +1999,7 @@ impl GitrustApp {
             ui.label(
                 RichText::new(&c.id[..10.min(c.id.len())])
                     .monospace()
-                    .color(theme::ACCENT),
+                    .color(theme::TEXT_DIM),
             );
             if ui
                 .small_button("Copy")
@@ -2040,32 +2030,35 @@ impl GitrustApp {
             )
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("{} changed file(s)", self.hist.files.len()))
+                    RichText::new(plural(self.hist.files.len(), "changed file"))
                         .small()
                         .color(theme::TEXT_DIM),
                 );
+                ui.add_space(2.0);
+                let row_h = 24.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
                 ScrollArea::vertical()
                     .id_salt("commit_files_list")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for f in &self.hist.files {
+                    .show_rows(ui, row_h, self.hist.files.len(), |ui, range| {
+                        for f in &self.hist.files[range] {
                             let sel = self.hist.selected_file.as_deref() == Some(f.path.as_str());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(f.kind.letter())
-                                        .monospace()
-                                        .color(kind_color(f.kind)),
-                                );
-                                let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-                                if ui
-                                    .selectable_label(sel, name)
-                                    .on_hover_text(&f.path)
-                                    .clicked()
-                                    && !sel
-                                {
-                                    clicked = Some(f.path.clone());
-                                }
-                            });
+                            let (rect, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), row_h),
+                                Sense::click(),
+                            );
+                            paint_file_row(
+                                &ui.painter_at(rect),
+                                rect,
+                                &f.path,
+                                f.kind,
+                                sel,
+                                resp.hovered(),
+                                None,
+                            );
+                            if resp.on_hover_text(&f.path).clicked() && !sel {
+                                clicked = Some(f.path.clone());
+                            }
                         }
                     });
             });
@@ -2254,18 +2247,30 @@ fn sync_action(snap: &Snapshot) -> (&'static str, String, Option<Op>) {
     ("In sync", "Fetch origin".into(), Some(Op::Fetch))
 }
 
+/// A two-line toolbar control: caption above, value below. `menu` draws
+/// the ▾ only when clicking opens a list, so a plain action never
+/// pretends to be a dropdown. `tone` colours the value (amber for an
+/// action that sends local work out, dim when there is nothing to do).
 fn toolbar_button(
     ui: &mut Ui,
     caption: &str,
     value: &str,
     width: f32,
     open: bool,
+    menu: bool,
+    tone: Color32,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+    let clickable = tone != theme::TEXT_DIM;
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.0), sense);
     let painter = ui.painter_at(rect);
     if open {
         painter.rect_filled(rect, 4.0, theme::SURFACE_HI);
-    } else if resp.hovered() {
+    } else if resp.hovered() && clickable {
         painter.rect_filled(rect, 4.0, theme::SURFACE);
     }
     let x = rect.left() + 12.0;
@@ -2277,7 +2282,7 @@ fn toolbar_button(
         theme::TEXT_DIM,
     );
     // Clip long names.
-    let max_chars = ((width - 40.0) / 7.5) as usize;
+    let max_chars = ((width - 40.0) / 8.0) as usize;
     let shown: String = if value.chars().count() > max_chars {
         let mut s: String = value.chars().take(max_chars.saturating_sub(1)).collect();
         s.push('…');
@@ -2289,17 +2294,23 @@ fn toolbar_button(
         egui::pos2(x, rect.top() + 30.0),
         Align2::LEFT_CENTER,
         shown,
-        FontId::proportional(14.5),
-        theme::TEXT,
+        theme::semibold(14.5),
+        tone,
     );
-    painter.text(
-        egui::pos2(rect.right() - 14.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        "▾",
-        FontId::proportional(12.0),
-        theme::TEXT_DIM,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if menu {
+        painter.text(
+            egui::pos2(rect.right() - 14.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            "▾",
+            FontId::proportional(12.0),
+            theme::TEXT_DIM,
+        );
+    }
+    if clickable {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -2384,6 +2395,72 @@ fn paint_check(painter: &egui::Painter, rect: egui::Rect, state: Check) {
     }
 }
 
+/// One file row, shared by the Changes list and a commit's file list so
+/// both read the same: [check] kind  name  folder/.
+/// Selection is a neutral fill with a light edge; amber is left to the
+/// checkbox, which is about the commit.
+fn paint_file_row(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    path: &str,
+    kind: ChangeKind,
+    selected: bool,
+    hovered: bool,
+    check: Option<Check>,
+) {
+    if selected {
+        painter.rect_filled(rect, 3.0, theme::SURFACE_HI);
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+            0.0,
+            theme::TEXT,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, 3.0, theme::SURFACE);
+    }
+    let y = rect.center().y;
+    let mut x = rect.left() + 10.0;
+    if let Some(state) = check {
+        paint_check(
+            painter,
+            egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, y), vec2(14.0, 14.0)),
+            state,
+        );
+        x = rect.left() + 32.0;
+    }
+    // Kind letter as its own column, next to the box, so it scans.
+    painter.text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        kind.letter(),
+        theme::mono_semibold(12.0),
+        kind_color(kind),
+    );
+    x += 16.0;
+    let (dir, file) = split_path(path);
+    let name_color = if kind == ChangeKind::Deleted {
+        theme::TEXT_DIM
+    } else {
+        theme::TEXT
+    };
+    let r = painter.text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        file,
+        FontId::proportional(theme::SIZE_BODY),
+        name_color,
+    );
+    if !dir.is_empty() {
+        painter.text(
+            egui::pos2(r.right() + 6.0, y),
+            Align2::LEFT_CENTER,
+            dir.trim_end_matches('/'),
+            FontId::proportional(theme::SIZE_META),
+            theme::TEXT_DIM,
+        );
+    }
+}
+
 /// Draws a diff. With `pick`, changed lines and hunk headers get
 /// checkboxes and a click on them returns what to toggle. Clicking only
 /// flips UI state; nothing is re-diffed until commit.
@@ -2403,20 +2480,40 @@ fn draw_diff(
         return None;
     };
 
+    // Header: folder / name, then +added −removed.
+    let (dir, file) = split_path(&diff.path);
+    let (added, removed) = diff.stats();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&diff.path).monospace().strong());
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if !dir.is_empty() {
+            ui.label(RichText::new(dir).color(theme::TEXT_DIM));
+        }
+        ui.label(RichText::new(file).font(theme::semibold(14.5)));
+        ui.add_space(12.0);
+        if !diff.binary {
+            ui.label(RichText::new(format!("+{added}")).monospace().color(theme::ADDED));
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("−{removed}")).monospace().color(theme::REMOVED));
+        }
         if loading {
+            ui.add_space(8.0);
             ui.spinner();
         }
         if pick.is_some() {
-            ui.label(
-                RichText::new("Click a line or hunk header to include or leave it out")
-                    .small()
-                    .color(theme::TEXT_DIM),
-            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Click a line to leave it out")
+                        .small()
+                        .color(theme::TEXT_DIM),
+                )
+                .on_hover_text(
+                    "The amber rail marks lines that go into the commit. Click beside a line \
+                     to leave it out or put it back; click beside a hunk header for the whole hunk.",
+                );
+            });
         }
     });
-    ui.separator();
+    ui.add_space(4.0);
 
     if diff.binary {
         ui.centered_and_justified(|ui| {
@@ -2434,7 +2531,7 @@ fn draw_diff(
         );
     }
 
-    let font = FontId::monospace(13.0);
+    let font = FontId::monospace(theme::SIZE_CODE);
     let char_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
     let row_h = 18.0;
     // Checkbox column when lines can be picked.
@@ -2467,19 +2564,64 @@ fn draw_diff(
                 };
                 let (full, resp) = ui.allocate_exact_size(vec2(content_w, row_h), sense);
                 let painter = ui.painter();
-                if let Some(state) = check {
-                    let cb = egui::Rect::from_center_size(
-                        egui::pos2(full.left() + 11.0, full.center().y),
-                        vec2(12.0, 12.0),
+                let rect =
+                    egui::Rect::from_min_max(egui::pos2(full.left() + cb_w, full.top()), full.max);
+                // Left-out lines are drawn dimmed, with no tint.
+                let dim = check == Some(Check::None) && line.kind != LineKind::Hunk;
+                let (bg, edge, sign_color, sign) = match line.kind {
+                    LineKind::Added if dim => (Color32::TRANSPARENT, None, theme::TEXT_DIM, "+"),
+                    LineKind::Removed if dim => (Color32::TRANSPARENT, None, theme::TEXT_DIM, "−"),
+                    LineKind::Added => (theme::ADDED_BG, Some(theme::ADDED), theme::ADDED, "+"),
+                    LineKind::Removed => {
+                        (theme::REMOVED_BG, Some(theme::REMOVED), theme::REMOVED, "−")
+                    }
+                    LineKind::Hunk => (theme::HUNK_BG, None, theme::RENAMED, ""),
+                    LineKind::Meta => (Color32::TRANSPARENT, None, theme::TEXT_DIM, ""),
+                    LineKind::Context => (Color32::TRANSPARENT, None, theme::TEXT, " "),
+                };
+                if bg != Color32::TRANSPARENT {
+                    painter.rect_filled(rect, 0.0, bg);
+                }
+                // The added/removed edge is only drawn where there is no
+                // commit rail beside it (history diffs).
+                if let (Some(c), None) = (edge, check) {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(rect.min, vec2(2.0, row_h)),
+                        0.0,
+                        c,
                     );
-                    if resp.hovered() {
-                        painter.rect_filled(
-                            egui::Rect::from_min_size(full.min, vec2(cb_w, row_h)),
-                            0.0,
-                            theme::SURFACE_HI,
+                }
+                // The commit rail: an amber bar beside every line that goes
+                // into the commit. Consecutive picked lines join into one
+                // rail; a left-out line breaks it and shows an empty slot.
+                if let Some(state) = check {
+                    let col = egui::Rect::from_min_size(full.min, vec2(cb_w, row_h));
+                    let hovered = resp.hovered();
+                    if hovered {
+                        painter.rect_filled(col, 0.0, theme::SURFACE_HI);
+                    }
+                    if line.kind == LineKind::Hunk {
+                        let cb = egui::Rect::from_center_size(col.center(), vec2(12.0, 12.0));
+                        paint_check(painter, cb, state);
+                    } else if state == Check::All {
+                        let bar = egui::Rect::from_center_size(col.center(), vec2(4.0, row_h));
+                        painter.rect_filled(bar, 0.0, theme::ACCENT);
+                    } else {
+                        let slot = egui::Rect::from_center_size(col.center(), vec2(8.0, 8.0));
+                        painter.rect_stroke(
+                            slot,
+                            2.0,
+                            Stroke::new(
+                                1.0,
+                                if hovered {
+                                    theme::TEXT
+                                } else {
+                                    theme::TEXT_DIM
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
                         );
                     }
-                    paint_check(painter, cb, state);
                     if resp.clicked() {
                         picked = Some(if line.kind == LineKind::Hunk {
                             Pick::Hunk(idx)
@@ -2487,29 +2629,7 @@ fn draw_diff(
                             Pick::Line(idx)
                         });
                     }
-                }
-                let rect =
-                    egui::Rect::from_min_max(egui::pos2(full.left() + cb_w, full.top()), full.max);
-                // Left-out lines are drawn dimmed.
-                let dim = check == Some(Check::None) && line.kind != LineKind::Hunk;
-                let (bg, fg, sign) = match line.kind {
-                    _ if dim => (
-                        Color32::TRANSPARENT,
-                        theme::TEXT_DIM,
-                        if line.kind == LineKind::Added {
-                            "+"
-                        } else {
-                            "-"
-                        },
-                    ),
-                    LineKind::Added => (theme::ADDED_BG, theme::ADDED, "+"),
-                    LineKind::Removed => (theme::REMOVED_BG, theme::REMOVED, "-"),
-                    LineKind::Hunk => (theme::HUNK_BG, theme::RENAMED, ""),
-                    LineKind::Meta => (Color32::TRANSPARENT, theme::TEXT_DIM, ""),
-                    LineKind::Context => (Color32::TRANSPARENT, theme::TEXT, " "),
-                };
-                if bg != Color32::TRANSPARENT {
-                    painter.rect_filled(rect, 0.0, bg);
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
                 let y = rect.center().y;
                 let num = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
@@ -2528,17 +2648,20 @@ fn draw_diff(
                     small,
                     theme::TEXT_DIM,
                 );
-                let text_color = if line.kind == LineKind::Context {
-                    theme::TEXT
-                } else {
-                    fg
+                // Code keeps its normal ink; the sign, edge and tint say
+                // added/removed. Hunk headers and left-out lines stay dim.
+                let text_color = match line.kind {
+                    LineKind::Hunk => theme::RENAMED,
+                    LineKind::Meta => theme::TEXT_DIM,
+                    _ if dim => theme::TEXT_DIM,
+                    _ => theme::TEXT,
                 };
                 painter.text(
                     egui::pos2(rect.left() + 80.0, y),
                     Align2::LEFT_CENTER,
                     sign,
                     font.clone(),
-                    fg,
+                    sign_color,
                 );
                 painter.text(
                     egui::pos2(rect.left() + gutter - cb_w, y),

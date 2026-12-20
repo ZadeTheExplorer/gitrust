@@ -7,18 +7,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gitrust_core::compare::Comparison;
 use gitrust_core::conflicts::{ConflictKind, ConflictState};
 use gitrust_core::git_ops::CommitInfo;
-use gitrust_core::git_ops::{FileDiff, LineKind};
+use gitrust_core::git_ops::{ChangeKind, FileDiff, LineKind};
 use gitrust_core::github::TokenSource;
 use gitrust_core::ide;
 use gitrust_core::partial::{Check, Selection};
 use gitrust_core::rebase::Action as PlanAction;
 use gitrust_core::state::{NoRepoAction, default_path};
+use gitrust_core::text::{plural, split_path};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Wrap,
 };
 
 use crate::app::{
@@ -179,6 +181,29 @@ fn truncate(s: &str, w: usize) -> String {
     }
 }
 
+/// "name folder": the file name in full ink, its folder dimmed after it,
+/// both clipped to `room` columns. Matches the desktop app's file rows.
+fn file_spans(path: &str, kind: ChangeKind, room: usize) -> Vec<Span<'static>> {
+    let path = clean(path);
+    let (dir, file) = split_path(&path);
+    let name = truncate(file, room);
+    let left = room.saturating_sub(name.chars().count() + 1);
+    let name_style = if kind == ChangeKind::Deleted {
+        theme::dim()
+    } else {
+        Style::default().fg(theme::TEXT)
+    };
+    let dir = dir.trim_end_matches('/');
+    let mut spans = vec![Span::styled(name, name_style)];
+    if !dir.is_empty() && left > 1 {
+        spans.push(Span::styled(
+            format!(" {}", truncate(dir, left)),
+            theme::dim(),
+        ));
+    }
+    spans
+}
+
 /// Renders a selectable list; returns the (row rect, item index) pairs
 /// drawn so callers can add finer hit regions (e.g. checkboxes).
 fn list(
@@ -265,11 +290,35 @@ fn diff_view(
     pick: Option<Pick>,
 ) -> usize {
     let title = match diff {
-        Some(Ok(d)) => format!(" {} ", clean(&d.path)),
-        _ => " Diff ".into(),
+        Some(Ok(d)) => {
+            let path = clean(&d.path);
+            let (dir, file) = split_path(&path);
+            let mut spans = vec![
+                Span::raw(" "),
+                Span::styled(dir.to_string(), theme::dim()),
+                Span::styled(
+                    file.to_string(),
+                    theme::accent().add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !d.binary {
+                let (a, r) = d.stats();
+                spans.push(Span::styled(
+                    format!("  +{a}"),
+                    Style::default().fg(theme::ADDED),
+                ));
+                spans.push(Span::styled(
+                    format!(" −{r}"),
+                    Style::default().fg(theme::REMOVED),
+                ));
+            }
+            spans.push(Span::raw(" "));
+            Line::from(spans)
+        }
+        _ => Line::styled(" Diff ", theme::accent()),
     };
     let focused = pick.is_some_and(|p| p.cursor.is_some());
-    let mut block = pane(Line::styled(title, theme::accent()), focused);
+    let mut block = pane(title, focused);
     if pick.is_some() {
         let hint = if focused {
             " space line · a hunk · [ ] jump · esc back "
@@ -348,38 +397,57 @@ fn diff_view(
             n.map(|n| format!("{n:>5}"))
                 .unwrap_or_else(|| "     ".into())
         };
-        let (sign, style) = match l.kind {
-            LineKind::Added if left_out => ("+", theme::dim()),
-            LineKind::Removed if left_out => ("-", theme::dim()),
-            LineKind::Added => ("+", Style::default().fg(theme::ADDED).bg(theme::ADDED_BG)),
+        // Code keeps its normal ink; the coloured sign and the row tint
+        // say added/removed. Left-out lines lose both and go dim.
+        let (sign, sign_style, style) = match l.kind {
+            LineKind::Added if left_out => ("+", theme::dim(), theme::dim()),
+            LineKind::Removed if left_out => ("-", theme::dim(), theme::dim()),
+            LineKind::Added => (
+                "+",
+                Style::default().fg(theme::ADDED).bg(theme::ADDED_BG),
+                Style::default().fg(theme::TEXT).bg(theme::ADDED_BG),
+            ),
             LineKind::Removed => (
                 "-",
                 Style::default().fg(theme::REMOVED).bg(theme::REMOVED_BG),
+                Style::default().fg(theme::TEXT).bg(theme::REMOVED_BG),
             ),
-            LineKind::Hunk => (" ", Style::default().fg(theme::RENAMED).bg(theme::HUNK_BG)),
-            LineKind::Meta => (" ", theme::dim()),
-            LineKind::Context => (" ", Style::default().fg(theme::TEXT)),
+            LineKind::Hunk => {
+                let st = Style::default().fg(theme::RENAMED).bg(theme::HUNK_BG);
+                (" ", st, st)
+            }
+            LineKind::Meta => (" ", theme::dim(), theme::dim()),
+            LineKind::Context => (" ", Style::default(), Style::default().fg(theme::TEXT)),
         };
         let gutter = if l.kind == LineKind::Hunk {
             "           ".to_string()
         } else {
             format!("{} {}", num(l.old_no), num(l.new_no))
         };
-        let mut text = format!("{sign} {}", clean(&l.text));
+        let mut text = format!(" {}", clean(&l.text));
         // Pad so the background colour spans the whole row.
-        let width = inner.width.saturating_sub(12 + cb_w) as usize;
+        let width = inner.width.saturating_sub(13 + cb_w) as usize;
         let n = text.chars().count();
         if n < width {
             text.push_str(&" ".repeat(width - n));
         }
         let mut spans = Vec::with_capacity(4);
         if pick.is_some() {
-            let cb = check
-                .map(|c| format!("{} ", c.boxed()))
-                .unwrap_or_else(|| "    ".into());
-            let st = match check {
-                Some(Check::None) | None => theme::dim(),
-                _ => theme::accent(),
+            // The commit rail: picked lines get an amber bar that joins up
+            // across consecutive rows; a left-out line breaks it with a dot.
+            // Hunk headers keep a tri-state box for the whole hunk.
+            let (cb, st) = match (l.kind, check) {
+                (LineKind::Hunk, Some(c)) => (
+                    format!("{} ", c.boxed()),
+                    if c == Check::None {
+                        theme::dim()
+                    } else {
+                        theme::accent()
+                    },
+                ),
+                (_, Some(Check::None)) => (" ·  ".to_string(), theme::dim()),
+                (_, Some(_)) => (" ▌  ".to_string(), theme::accent()),
+                (_, None) => ("    ".to_string(), theme::dim()),
             };
             spans.push(Span::styled(cb, st));
         }
@@ -393,6 +461,7 @@ fn diff_view(
         };
         spans.push(Span::styled(gutter, gutter_style));
         spans.push(Span::raw(" "));
+        spans.push(Span::styled(sign, sign_style));
         spans.push(Span::styled(text, style));
         lines.push(Line::from(spans));
     }
@@ -848,7 +917,11 @@ fn draw_conflicts(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App, state: &Con
     } else if unresolved == 0 {
         format!(" {}: all conflicts resolved ", state.op.label())
     } else {
-        format!(" {}: {unresolved} conflicted file(s) ", state.op.label())
+        format!(
+            " {}: {} ",
+            state.op.label(),
+            plural(unresolved, "conflicted file")
+        )
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1011,8 +1084,8 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         Span::styled(format!("{all} "), theme::accent()),
         Span::styled(
             format!(
-                "{included} of {} files will be committed{partly}",
-                changes.len()
+                "{included} of {} will be committed{partly}",
+                plural(changes.len(), "file")
             ),
             theme::dim(),
         ),
@@ -1034,7 +1107,7 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             .map(|c| {
                 let check = app.sel.file(&c.path);
                 let checked = check != Check::None;
-                Line::from(vec![
+                let mut spans = vec![
                     Span::styled(
                         format!("{} ", check.boxed()),
                         if checked {
@@ -1049,8 +1122,9 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                             .fg(theme::kind_color(c.kind))
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(truncate(&clean(&c.path), w.saturating_sub(7))),
-                ])
+                ];
+                spans.extend(file_spans(&c.path, c.kind, w.saturating_sub(7)));
+                Line::from(spans)
             })
             .collect();
         let mut sel = app.files_sel;
@@ -1823,15 +1897,14 @@ fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 let rows: Vec<Line> = files
                     .iter()
                     .map(|fc| {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{} ", fc.kind.letter()),
-                                Style::default()
-                                    .fg(theme::kind_color(fc.kind))
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::raw(truncate(&clean(&fc.path), w.saturating_sub(3))),
-                        ])
+                        let mut spans = vec![Span::styled(
+                            format!("{} ", fc.kind.letter()),
+                            Style::default()
+                                .fg(theme::kind_color(fc.kind))
+                                .add_modifier(Modifier::BOLD),
+                        )];
+                        spans.extend(file_spans(&fc.path, fc.kind, w.saturating_sub(3)));
+                        Line::from(spans)
                     })
                     .collect();
                 let mut sel = app.hist_files_sel;
@@ -2579,8 +2652,8 @@ fn draw_rewrite(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         Paragraph::new(vec![
             Line::styled(
                 format!(
-                    "{} unpushed commit(s) on {}, oldest first. Squash folds into the kept commit above. Loaded in {} ms.",
-                    plan.items.len(),
+                    "{} on {}, oldest first. Squash folds into the kept commit above. Loaded in {} ms.",
+                    plural(plan.items.len(), "unpushed commit"),
                     clean(&plan.branch),
                     plan.load_ms
                 ),
@@ -2590,7 +2663,8 @@ fn draw_rewrite(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 plan.limit_note.clone().unwrap_or_default(),
                 Style::default().fg(theme::MODIFIED),
             ),
-        ]),
+        ])
+        .wrap(Wrap { trim: true }),
         Rect { height: 2, ..inner },
     );
     let list_area = Rect {

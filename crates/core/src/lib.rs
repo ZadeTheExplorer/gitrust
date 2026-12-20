@@ -12,4 +12,5 @@ pub mod partial;
 pub mod rebase;
 pub mod scan;
 pub mod state;
+pub mod text;
 pub mod worker;

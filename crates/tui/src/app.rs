@@ -1731,7 +1731,14 @@ impl App {
                 };
                 if state.unresolved() > 0 {
                     self.notify(
-                        format!("{} file(s) still have conflict markers", state.unresolved()),
+                        {
+                            let n = state.unresolved();
+                            format!(
+                                "{} still {} conflict markers",
+                                gitrust_core::text::plural(n, "file"),
+                                if n == 1 { "has" } else { "have" }
+                            )
+                        },
                         true,
                     );
                     return;

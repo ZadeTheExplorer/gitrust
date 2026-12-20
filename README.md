@@ -67,7 +67,7 @@ Cargo workspace:
 | Path | Purpose |
 | --- | --- |
 | `crates/core` (`gitrust-core`) | No UI code. `git_ops.rs` (status, diff, commit, branches, fetch/pull/push), `compare.rs` (branch comparison, log), `clone.rs` (clone, folder import), `ide.rs` (editor launch), `state.rs` (TUI settings file), `github.rs` (token lookup + repo list, `github` feature), `worker.rs` (background jobs) |
-| `crates/gui` (`gitrust`) | Desktop app: `app.rs` UI, `theme.rs` "Ember" theme |
+| `crates/gui` (`gitrust`) | Desktop app: `app.rs` UI, `theme.rs` "Ember" theme and fonts. `assets/fonts` holds Atkinson Hyperlegible Next and Mono (SIL Open Font License, see `OFL.txt`) |
 | `crates/tui` (`gitrust-tui`) | Terminal app: `app.rs` state + input, `ui.rs` rendering + click regions, `tests.rs` end-to-end click tests |
 
 ---

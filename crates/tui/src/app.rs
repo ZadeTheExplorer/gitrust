@@ -177,6 +177,8 @@ pub enum Action {
     Push,
     OpenIdeRepo,
     OpenIdeSelected,
+    /// Open the repository's page on GitHub / GitLab in the browser.
+    OpenWeb,
     Select(ListId, usize),
     Activate(ListId, usize),
     ToggleFile(usize),
@@ -479,6 +481,8 @@ pub struct App {
 
     /// A terminal editor (vim, helix…) to run with the TUI suspended.
     pub pending_launch: Option<ide::Launch>,
+    /// Opens a URL in the browser; tests swap in a recorder.
+    pub open_url: fn(&str) -> Result<String, String>,
 
     pub rewrite: RewriteUi,
     rewrite_gen: u64,
@@ -583,6 +587,7 @@ impl App {
             last_click: None,
             diff_height: 20,
             pending_launch: None,
+            open_url: gitrust_core::web::open_in_browser,
             rewrite: RewriteUi::default(),
             rewrite_gen: 0,
             bg_tx,
@@ -1648,6 +1653,28 @@ impl App {
         }
     }
 
+    fn open_web(&mut self) {
+        if self.screen != Screen::Repo {
+            return;
+        }
+        match self
+            .snapshot
+            .as_ref()
+            .map(|s| (s.has_remote, s.web_url.clone()))
+        {
+            Some((_, Some(url))) => match (self.open_url)(&url) {
+                Ok(m) => self.notify(m, false),
+                Err(e) => self.notify(e, true),
+            },
+            Some((false, None)) => self.notify("This repository has no remote", true),
+            Some((true, None)) => self.notify(
+                "The remote is not on a web host (local path or unknown URL)",
+                true,
+            ),
+            None => {}
+        }
+    }
+
     fn open_ide_selected(&mut self) {
         if self.screen == Screen::Repos {
             if let Some(r) = self.selected_repo() {
@@ -1748,6 +1775,7 @@ impl App {
                 }
             }
             Action::OpenIdeSelected => self.open_ide_selected(),
+            Action::OpenWeb => self.open_web(),
             Action::Select(list, i) => self.select(list, i),
             Action::Activate(list, i) => {
                 self.select(list, i);
@@ -2549,6 +2577,7 @@ impl App {
             KeyCode::Char(',') => return self.do_action(Action::Settings),
             KeyCode::Char('e') => return self.do_action(Action::OpenIdeSelected),
             KeyCode::Char('E') => return self.do_action(Action::OpenIdeRepo),
+            KeyCode::Char('w') => return self.do_action(Action::OpenWeb),
             _ => {}
         }
         match self.screen {

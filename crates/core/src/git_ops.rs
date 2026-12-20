@@ -69,6 +69,9 @@ pub struct Snapshot {
     pub changes: Vec<FileChange>,
     pub branches: Vec<BranchInfo>,
     pub has_remote: bool,
+    /// Browser page of the repository on its host (GitHub, GitLab, …),
+    /// from the upstream remote, else `origin`, else the first remote.
+    pub web_url: Option<String>,
     /// HEAD commit id, used to tell when history needs reloading.
     pub head_oid: Option<String>,
     /// HEAD commit is already on its upstream (undo/amend would rewrite shared history).
@@ -256,6 +259,9 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     };
 
     snap.has_remote = repo.remotes().map(|r| !r.is_empty()).unwrap_or(false);
+    if snap.has_remote {
+        snap.web_url = crate::web::repo_web_url(&repo, snap.head_branch.as_deref());
+    }
 
     let mut stashes = Vec::new();
     let _ = repo.stash_foreach(|index, message, _oid| {

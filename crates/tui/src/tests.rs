@@ -593,7 +593,7 @@ fn rewrite_squash_reword_and_reorder_from_history() {
     h.click(|a| *a == Action::OpenRewrite);
     h.wait("plan", |a| a.rewrite.plan.is_some());
     let s = h.screen();
-    assert!(s.contains("4 unpushed commit(s)"), "{s}");
+    assert!(s.contains("4 unpushed commits"), "{s}");
     // Rows (oldest first): base, add b, add c, add d.
     h.click(|a| *a == Action::RewriteSet(2, gitrust_core::rebase::Action::Squash));
     // Reword "add b" with the keyboard.
@@ -642,7 +642,7 @@ fn rewrite_conflict_shows_files_and_abort_restores() {
                 .is_some_and(|s| s.in_progress.as_ref().is_some_and(|c| !c.files.is_empty()))
     });
     let s = h.screen();
-    assert!(s.contains("Rebase: 1 conflicted file(s)"), "{s}");
+    assert!(s.contains("Rebase: 1 conflicted file"), "{s}");
     assert!(s.contains("a.txt"), "{s}");
     // Continue is disabled while markers remain; F6 explains why.
     assert!(!h.app.hits.iter().any(|(_, a)| *a == Action::ContinueOp));
@@ -696,7 +696,7 @@ fn to_html(buf: &ratatui::buffer::Buffer) -> String {
         _ => d.to_string(),
     };
     let mut out = String::from(
-        "<html><body style='margin:0;background:#14161b'><pre style='margin:0;padding:8px;\
+        "<html><body style='margin:0;background:#111920'><pre style='margin:0;padding:8px;\
          font:14px/1.2 \"DejaVu Sans Mono\",monospace;color:#d8dbe0'>",
     );
     for y in 0..buf.area.height {
@@ -716,7 +716,7 @@ fn to_html(buf: &ratatui::buffer::Buffer) -> String {
             out.push_str(&format!(
                 "<span style='color:{};background:{};{bold}'>{sym}</span>",
                 hex(c.fg, "#d8dbe0"),
-                hex(c.bg, "#14161b")
+                hex(c.bg, "#111920")
             ));
         }
         out.push('\n');
@@ -777,6 +777,23 @@ fn dump_screens() {
         .unwrap();
     };
     shot(&mut h, "changes");
+    // Leave one line of src/auth.rs out to show the broken commit rail.
+    let i = h
+        .app
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .changes
+        .iter()
+        .position(|c| c.path == "src/auth.rs")
+        .unwrap();
+    h.click(|a| *a == Action::Select(ListId::Files, i));
+    h.wait(
+        "auth diff",
+        |a| matches!(&a.diff, Some(Ok(d)) if d.path == "src/auth.rs"),
+    );
+    h.click(|a| matches!(a, Action::ToggleLine(_)));
+    shot(&mut h, "changes-picked");
     h.click(|a| *a == Action::SetTab(Tab::Compare));
     h.wait("cmp", |a| a.cmp_diff.is_some());
     let i = match &h.app.comparison {

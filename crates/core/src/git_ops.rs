@@ -128,6 +128,17 @@ pub struct FileDiff {
     pub fingerprint: Option<String>,
 }
 
+impl FileDiff {
+    /// (added, removed) line counts, for the "+12 −3" summary in both UIs.
+    pub fn stats(&self) -> (usize, usize) {
+        self.lines.iter().fold((0, 0), |(a, r), l| match l.kind {
+            LineKind::Added => (a + 1, r),
+            LineKind::Removed => (a, r + 1),
+            _ => (a, r),
+        })
+    }
+}
+
 /// Hard cap on diff lines kept in memory; beyond this the diff is truncated.
 pub const MAX_DIFF_LINES: usize = 50_000;
 

@@ -40,6 +40,14 @@ pub(super) struct CompareState {
     filter: String,
 }
 
+/// Selected rows use neutral ink, not the theme's violet selection, which
+/// is kept for unshared work and text selection.
+fn neutral_selection(ui: &mut Ui) {
+    let v = ui.visuals_mut();
+    v.selection.bg_fill = theme::SURFACE_HI;
+    v.selection.stroke = Stroke::new(1.0, theme::TEXT);
+}
+
 /// One row of the commits list: a side heading or a commit.
 enum CommitRow<'a> {
     Heading(String),
@@ -177,13 +185,15 @@ impl GitrustApp {
         let snap = self.snapshot.as_ref()?;
         let mut picked = None;
         let filter = self.cmp.filter.to_lowercase();
-        let width = ui.available_width();
+        // The combo adds its arrow and padding outside `width`.
+        let width = (ui.available_width() - 22.0).max(60.0);
         let label = current.unwrap_or("Pick a branch");
         egui::ComboBox::from_id_salt(id)
             .selected_text(RichText::new(clip(label, ((width - 30.0) / 7.2) as usize)))
             .width(width)
             .height(360.0)
             .show_ui(ui, |ui| {
+                neutral_selection(ui);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.cmp.filter)
                         .hint_text("Filter branches")
@@ -233,10 +243,18 @@ impl GitrustApp {
         let mut new_base = None;
         let mut new_head = None;
         let mut swap = false;
-        ui.horizontal(|ui| {
-            let swap_w = 30.0;
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - swap_w - 8.0);
+        // Swap button first, from the right, so the pickers get exactly the
+        // width that is left and never push the panel wider.
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            let can_swap = base.is_some() && head.is_some();
+            if ui
+                .add_enabled(can_swap, egui::Button::new("⇅").min_size(vec2(30.0, 50.0)))
+                .on_hover_text("Swap base and compare")
+                .clicked()
+            {
+                swap = true;
+            }
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 for (id, caption, side, out) in [
                     ("cmp_base", "Base", base.as_deref(), &mut new_base),
                     ("cmp_head", "Compare", head.as_deref(), &mut new_head),
@@ -254,17 +272,6 @@ impl GitrustApp {
                     });
                 }
             });
-            let can_swap = base.is_some() && head.is_some();
-            if ui
-                .add_enabled(
-                    can_swap,
-                    egui::Button::new("⇅").min_size(vec2(swap_w, 50.0)),
-                )
-                .on_hover_text("Swap base and compare")
-                .clicked()
-            {
-                swap = true;
-            }
         });
         let changed = new_base.is_some() || new_head.is_some() || swap;
         if let Some(b) = new_base {
@@ -367,6 +374,7 @@ impl GitrustApp {
         let files_n = c.files.len();
         let commits_n = c.ahead.len() + c.behind.len();
         ui.horizontal(|ui| {
+            neutral_selection(ui);
             for (list, label) in [
                 (CompareList::Files, format!("Files {files_n}")),
                 (CompareList::Commits, format!("Commits {commits_n}")),

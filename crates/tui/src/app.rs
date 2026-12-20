@@ -10,6 +10,7 @@ use gitrust_core::accounts::{self, Account, AccountStatus, Provider, RemoteRepo}
 use gitrust_core::branch_list::{self, BranchRow};
 use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::compare::{self, Comparison};
+use gitrust_core::filter::{ChangeFilter, FilteredChanges, KindFilter, PickFilter};
 use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot, StashInfo,
     repo_name_from_url,
@@ -162,6 +163,8 @@ pub enum Focus {
     Commit,
     Description,
     RepoFilter,
+    /// The Changes filter bar: letters toggle chips.
+    ChangeFilter,
     BranchFilter,
 }
 
@@ -196,8 +199,14 @@ pub enum Action {
     OpenWeb,
     Select(ListId, usize),
     Activate(ListId, usize),
+    /// Checkbox of a Changes row (a row of the filtered list).
     ToggleFile(usize),
     ToggleAll,
+    ToggleKindFilter(KindFilter),
+    /// Picks that filter; choosing the active one again turns it off.
+    PickFilter(PickFilter),
+    ClearChangeFilter,
+    FocusChangeFilter,
     /// Diff line index: move the diff cursor there.
     DiffCursor(usize),
     /// Diff line index: include/leave out that changed line.
@@ -435,7 +444,10 @@ pub struct App {
     /// Arrow keys move a line cursor in the diff (for picking lines).
     pub diff_focus: bool,
     pub diff_cursor: usize,
+    /// Row in the filtered Changes list (see [`App::file_rows`]).
     pub files_sel: Sel,
+    pub change_filter: ChangeFilter,
+    files_view: FilteredChanges,
     pub diff: Option<Result<FileDiff, String>>,
     diff_gen: u64,
     diff_for: Option<String>,
@@ -558,6 +570,8 @@ impl App {
             diff_focus: false,
             diff_cursor: 0,
             files_sel: Sel::default(),
+            change_filter: ChangeFilter::default(),
+            files_view: FilteredChanges::default(),
             diff: None,
             diff_gen: 0,
             diff_for: None,
@@ -684,6 +698,8 @@ impl App {
         self.sel.clear();
         self.diff_focus = false;
         self.files_sel = Sel::default();
+        self.change_filter.clear();
+        self.files_view.invalidate();
         self.diff = None;
         self.diff_for = None;
         self.branches_sel = Sel::default();
@@ -735,7 +751,44 @@ impl App {
     }
 
     pub fn selected_file(&self) -> Option<&git_ops::FileChange> {
-        self.snapshot.as_ref()?.changes.get(self.files_sel.selected)
+        let i = *self.files_view.cached().get(self.files_sel.selected)?;
+        self.snapshot.as_ref()?.changes.get(i)
+    }
+
+    /// Rows of the Changes list after the filter: indices into
+    /// `snapshot.changes`. Cached; cheap to call every frame.
+    pub fn file_rows(&mut self) -> &[usize] {
+        let changes = self
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |s| s.changes.as_slice());
+        self.files_view
+            .rows(changes, &self.sel, &self.change_filter)
+    }
+
+    pub fn kind_count(&self, k: KindFilter) -> usize {
+        self.files_view.count(k)
+    }
+
+    /// Re-applies the filter after the snapshot, the filter or the picks
+    /// changed. Keeps the selected file selected when it still shows;
+    /// otherwise the cursor stays on the same row.
+    fn refilter(&mut self) {
+        let before = self.selected_file().map(|f| f.path.clone());
+        let rows = self.file_rows().to_vec();
+        let changes = self
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |s| s.changes.as_slice());
+        if let Some(p) = before
+            && let Some(row) = rows.iter().position(|&i| changes[i].path == p)
+        {
+            self.files_sel.set(row);
+        }
+        self.files_sel.clamp(rows.len());
+        if self.tab == Tab::Changes && self.snapshot.is_some() {
+            self.request_diff(false);
+        }
     }
 
     fn request_diff(&mut self, force: bool) {
@@ -1049,7 +1102,8 @@ impl App {
                 match result {
                     Ok(snap) => {
                         self.sel.retain(&snap.changes);
-                        self.files_sel.clamp(snap.changes.len());
+                        let before = self.selected_file().map(|f| f.path.clone());
+                        self.files_view.invalidate();
                         // Keep the same branch selected when the list reorders.
                         let keep = self.selected_branch().map(|b| b.name);
                         let head_changed = self.cmp_head.is_none();
@@ -1059,6 +1113,13 @@ impl App {
                         }
                         self.snapshot = Some(snap);
                         self.snapshot_error = None;
+                        let rows = self.file_rows().to_vec();
+                        if let (Some(p), Some(s)) = (before, &self.snapshot)
+                            && let Some(row) = rows.iter().position(|&i| s.changes[i].path == p)
+                        {
+                            self.files_sel.set(row);
+                        }
+                        self.files_sel.clamp(rows.len());
                         self.reselect_branch(keep.as_deref());
                         if self.amend && !self.can_rewrite_head() {
                             self.amend = false;
@@ -1860,20 +1921,44 @@ impl App {
                 self.select(list, i);
                 self.activate(list);
             }
-            Action::ToggleFile(i) => {
-                if let Some(f) = self.snapshot.as_ref().and_then(|s| s.changes.get(i)) {
-                    let p = f.path.clone();
+            Action::ToggleFile(row) => {
+                self.diff_focus = false;
+                self.files_sel.set(row);
+                if let Some(p) = self.selected_file().map(|f| f.path.clone()) {
                     self.sel.toggle_file(&p);
                 }
-                self.diff_focus = false;
-                self.files_sel.set(i);
                 self.request_diff(false);
+                self.refilter();
             }
             Action::ToggleAll => {
-                if let Some(s) = &self.snapshot {
+                if self.change_filter.is_active() {
+                    // Only the files the filter shows.
+                    let rows = self.file_rows().to_vec();
+                    if let Some(s) = &self.snapshot {
+                        self.sel.toggle_files(rows.iter().map(|&i| &s.changes[i]));
+                    }
+                } else if let Some(s) = &self.snapshot {
                     self.sel.toggle_all(&s.changes);
                 }
+                self.refilter();
             }
+            Action::ToggleKindFilter(k) => {
+                self.change_filter.toggle_kind(k);
+                self.refilter();
+            }
+            Action::PickFilter(p) => {
+                self.change_filter.picks = if self.change_filter.picks == p {
+                    PickFilter::Any
+                } else {
+                    p
+                };
+                self.refilter();
+            }
+            Action::ClearChangeFilter => {
+                self.change_filter.clear();
+                self.refilter();
+            }
+            Action::FocusChangeFilter => self.focus = Focus::ChangeFilter,
             Action::DiffCursor(i) => {
                 self.diff_focus = true;
                 self.diff_cursor = i;
@@ -1895,6 +1980,7 @@ impl App {
                         self.sel.toggle_line(d, i);
                     }
                 }
+                self.refilter();
             }
             Action::FocusCommit => self.focus = Focus::Commit,
             Action::FocusDescription => self.focus = Focus::Description,
@@ -2666,6 +2752,34 @@ impl App {
                 }
                 return;
             }
+            Focus::ChangeFilter => {
+                let kind = |c: char| match c {
+                    'a' => Some(KindFilter::Added),
+                    'm' => Some(KindFilter::Modified),
+                    'd' => Some(KindFilter::Deleted),
+                    'r' => Some(KindFilter::Renamed),
+                    'c' | '!' => Some(KindFilter::Conflicted),
+                    _ => None,
+                };
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('/') => self.focus = Focus::None,
+                    KeyCode::Char('0') | KeyCode::Backspace => {
+                        self.do_action(Action::ClearChangeFilter)
+                    }
+                    KeyCode::Char('i') => self.do_action(Action::PickFilter(PickFilter::Included)),
+                    KeyCode::Char('p') => self.do_action(Action::PickFilter(PickFilter::Partly)),
+                    KeyCode::Char('o') => self.do_action(Action::PickFilter(PickFilter::Excluded)),
+                    KeyCode::Char(c) if kind(c).is_some() => {
+                        self.do_action(Action::ToggleKindFilter(kind(c).unwrap()))
+                    }
+                    // Anything else (arrows, space…) works on the list as usual.
+                    _ => {
+                        self.focus = Focus::None;
+                        return self.on_key(key);
+                    }
+                }
+                return;
+            }
             Focus::BranchFilter => {
                 match key.code {
                     KeyCode::Esc => {
@@ -2777,7 +2891,7 @@ impl App {
         let page = self.diff_height.max(1) as isize;
         match self.tab {
             Tab::Changes => {
-                let len = self.snapshot.as_ref().map_or(0, |s| s.changes.len());
+                let len = self.file_rows().len();
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.files_sel.step(-1, len);
@@ -2793,6 +2907,7 @@ impl App {
                     KeyCode::Right | KeyCode::Char('l') => self.focus_diff(),
                     KeyCode::Char('a') => self.do_action(Action::ToggleAll),
                     KeyCode::Char('A') => self.do_action(Action::ToggleAmend),
+                    KeyCode::Char('/') => self.do_action(Action::FocusChangeFilter),
                     KeyCode::Char('c') => self.focus = Focus::Commit,
                     KeyCode::Char('d') => self.focus = Focus::Description,
                     KeyCode::Char('x') | KeyCode::Delete => self.do_action(Action::DiscardSelected),
@@ -3351,10 +3466,7 @@ impl App {
             ScrollId::List(list) => {
                 let (sel, len) = match list {
                     ListId::Repos => (&mut self.repos_sel, self.state.repos.len()),
-                    ListId::Files => (
-                        &mut self.files_sel,
-                        self.snapshot.as_ref().map_or(0, |s| s.changes.len()),
-                    ),
+                    ListId::Files => (&mut self.files_sel, self.files_view.cached().len()),
                     ListId::Branches => {
                         let n = self.branch_rows().len();
                         (&mut self.branches_sel, n)

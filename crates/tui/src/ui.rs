@@ -6,6 +6,7 @@ use gitrust_core::accounts::{AccountStatus, Provider};
 use gitrust_core::branch_list::BranchRow;
 use gitrust_core::compare::Comparison;
 use gitrust_core::conflicts::{ConflictKind, ConflictState};
+use gitrust_core::filter::{KindFilter, PickFilter};
 use gitrust_core::git_ops::CommitInfo;
 use gitrust_core::git_ops::{ChangeKind, FileDiff, LineKind};
 use gitrust_core::ide;
@@ -653,11 +654,14 @@ fn draw_status(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
             " Enter commit · Tab summary/description · Esc cancel "
         }
         (_, Focus::RepoFilter) => " type to filter · Enter open · Esc clear ",
+        (_, Focus::ChangeFilter) => {
+            " a m d r c kinds · i in · p partly · o out · 0 clear · Esc done "
+        }
         (_, Focus::BranchFilter) => " type to search · ↑ ↓ pick · Enter check out · Esc clear ",
         (Screen::Repos, _) => " Enter open · / filter · , settings · ? help · q quit ",
         (Screen::Repo, _) => match app.tab {
             Tab::Changes => {
-                " c commit · x discard · S stash · z stashes · A amend · u undo · ? help · q quit "
+                " c commit · / filter · x discard · S stash · z stashes · A amend · u undo · ? help · q quit "
             }
             Tab::History => " ← → commits/files · J K scroll diff · u undo · ? help · q quit ",
             _ => " 1-4 tabs · r refresh · e open in IDE · w web · b repos · ? help · q quit ",
@@ -1131,6 +1135,99 @@ fn split_lr(cx: &mut Cx, area: Rect) -> [Rect; 2] {
     [l, r]
 }
 
+/// Chip row above the Changes list: kind chips (with counts), then how the
+/// file stands in the commit. Click a chip, or press / then its letter.
+fn draw_change_filter(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
+    let filter = app.change_filter;
+    let focused = app.focus == Focus::ChangeFilter;
+    let mut x = area.x;
+    let end = area.x + area.width;
+    let mut put =
+        |f: &mut Frame, cx: &mut Cx, text: String, style: Style, action: Option<Action>| {
+            let w = text.chars().count() as u16;
+            if x + w > end {
+                return false;
+            }
+            let r = Rect::new(x, area.y, w, 1);
+            // Hover tints only chips that are off; an "on" chip keeps its fill.
+            let hovered = action.is_some() && style.bg.is_none() && cx.hovered(r);
+            let style = if hovered {
+                style.bg(theme::SURFACE)
+            } else {
+                style
+            };
+            f.render_widget(Paragraph::new(Span::styled(text, style)), r);
+            if let Some(a) = action {
+                cx.hit(r, a);
+            }
+            x += w;
+            true
+        };
+    put(
+        f,
+        cx,
+        if focused { "/ ".into() } else { "  ".into() },
+        if focused {
+            theme::title()
+        } else {
+            theme::dim()
+        },
+        Some(Action::FocusChangeFilter),
+    );
+    for k in KindFilter::ALL {
+        let n = app.kind_count(k);
+        let on = filter.kind_on(k);
+        if n == 0 && !on {
+            continue;
+        }
+        let color = theme::kind_color(k.kind());
+        let style = if on {
+            Style::default()
+                .fg(theme::BG)
+                .bg(color)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(color)
+        };
+        put(
+            f,
+            cx,
+            format!(" {} {n} ", k.kind().letter()),
+            style,
+            Some(Action::ToggleKindFilter(k)),
+        );
+    }
+    put(f, cx, " │".into(), theme::dim(), None);
+    for (p, label) in [
+        (PickFilter::Included, "in"),
+        (PickFilter::Partly, "partly"),
+        (PickFilter::Excluded, "out"),
+    ] {
+        let style = if filter.picks == p {
+            Style::default()
+                .fg(theme::BG)
+                .bg(theme::FOCUS)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme::dim()
+        };
+        put(
+            f,
+            cx,
+            format!(" {label} "),
+            style,
+            Some(Action::PickFilter(p)),
+        );
+    }
+    if filter.is_active() {
+        let clear = Some(Action::ClearChangeFilter);
+        // Just "×" when the pane is narrow (120-column terminals).
+        if !put(f, cx, " × clear".into(), theme::dim(), clear.clone()) {
+            put(f, cx, " ×".into(), theme::dim(), clear);
+        }
+    }
+}
+
 fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let [left, right] = split_lr(cx, area);
     let [files_area, commit_area] =
@@ -1141,6 +1238,8 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .as_ref()
         .map(|s| s.changes.clone())
         .unwrap_or_default();
+    let rows_idx = app.file_rows().to_vec();
+    let filtered = app.change_filter.is_active();
     let included = app.sel.included_count(&changes);
     let partial = app.sel.partial_count();
     let block = pane(
@@ -1152,12 +1251,17 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     if inner.height == 0 {
         return;
     }
-    let [head, rows_area, actions] = Layout::vertical([
+    let has_bar = !changes.is_empty() || filtered;
+    let [head, bar, rows_area, actions] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(u16::from(has_bar)),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .areas(inner);
+    if has_bar {
+        draw_change_filter(f, cx, bar, app);
+    }
     let n_stash = app.snapshot.as_ref().map_or(0, |s| s.stashes.len());
     let idle = app.busy.is_none();
     let has = !changes.is_empty();
@@ -1172,36 +1276,49 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         items.insert(1, (stash_label.as_str(), Action::OpenStashes, Btn::Normal));
     }
     cx.buttons(f, actions, &items, false);
-    let all = app.sel.all_state(&changes).boxed();
-    let partly = if partial > 0 {
+    let all = if filtered {
+        app.sel.files_state(rows_idx.iter().map(|&i| &changes[i]))
+    } else {
+        app.sel.all_state(&changes)
+    }
+    .boxed();
+    let mut partly = if partial > 0 {
         format!(" ({partial} partly)")
     } else {
         String::new()
     };
+    if filtered {
+        partly.push_str(&format!(" · {} shown", rows_idx.len()));
+    }
+    let mut summary = format!(
+        "{included} of {} will be committed{partly}",
+        plural(changes.len(), "file")
+    );
+    if summary.chars().count() + 4 > head.width as usize {
+        // Short form for narrow panes.
+        summary = format!("{included}/{} to commit{partly}", changes.len());
+    }
     let head_line = Line::from(vec![
         Span::styled(format!("{all} "), theme::accent()),
-        Span::styled(
-            format!(
-                "{included} of {} will be committed{partly}",
-                plural(changes.len(), "file")
-            ),
-            theme::dim(),
-        ),
+        Span::styled(summary, theme::dim()),
     ]);
     f.render_widget(Paragraph::new(head_line), head);
     cx.hit(Rect { width: 4, ..head }, Action::ToggleAll);
 
-    if changes.is_empty() {
+    if rows_idx.is_empty() {
         let msg = if app.snapshot.is_none() {
             "Loading…"
+        } else if !changes.is_empty() {
+            "No changes match the filter (/ then 0 clears it)"
         } else {
             "No local changes"
         };
         f.render_widget(Paragraph::new(Line::styled(msg, theme::dim())), rows_area);
     } else {
         let w = rows_area.width as usize;
-        let rows: Vec<Line> = changes
+        let rows: Vec<Line> = rows_idx
             .iter()
+            .map(|&i| &changes[i])
             .map(|c| {
                 let check = app.sel.file(&c.path);
                 let checked = check != Check::None;
@@ -1889,7 +2006,37 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
 fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let [left, right] = split_lr(cx, area);
     let commits_active = app.hist_pane == HistPane::Commits;
-    let block = pane(Line::styled(" History ", theme::title()), commits_active);
+    let unpushed = app.snapshot.as_ref().map(|s| &s.unpushed);
+    let n_unpushed = unpushed.map_or(0, |u| u.ids.len());
+    let mut title = vec![Span::styled(" History ", theme::title())];
+    if n_unpushed > 0 {
+        let plus = if unpushed.is_some_and(|u| u.capped) {
+            "+"
+        } else {
+            ""
+        };
+        // With an upstream the marks mean "not on that branch".
+        let remote = app
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.upstream.as_deref())
+            .or_else(|| unpushed.and_then(|u| u.remote.as_deref()))
+            .unwrap_or("remote");
+        // Long form when it fits beside the "Squash/reorder" button.
+        let long = format!("↑ {n_unpushed}{plus} not on {} ", clean(remote));
+        // Space between " History " and the button (24 wide, 2 from the edge).
+        let room = (left.width as usize).saturating_sub(9 + 24 + 2 + 1);
+        let short = format!("↑{n_unpushed}{plus} unpushed ");
+        let text = if long.chars().count() <= room {
+            long
+        } else if short.chars().count() <= room {
+            short
+        } else {
+            format!("↑{n_unpushed}{plus} ")
+        };
+        title.push(Span::styled(text, theme::accent()));
+    }
+    let block = pane(Line::from(title), commits_active);
     let inner = block.inner(left);
     f.render_widget(block, left);
     // "Edit commits" button on the pane's top border.
@@ -1939,9 +2086,19 @@ fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .iter()
         .map(|c| {
             let when = ago(c.time);
-            let sum_w = w.saturating_sub(9 + when.chars().count() + 1);
+            // "↑" + violet id = not pushed yet (violet is for unshared work).
+            let local = unpushed.is_some_and(|u| u.contains(&c.id));
+            let sum_w = w.saturating_sub(11 + when.chars().count() + 1);
             Line::from(vec![
-                Span::styled(format!("{} ", &c.id[..7.min(c.id.len())]), theme::dim()),
+                if local {
+                    Span::styled("↑ ", theme::accent())
+                } else {
+                    Span::raw("  ")
+                },
+                Span::styled(
+                    format!("{} ", &c.id[..7.min(c.id.len())]),
+                    if local { theme::accent() } else { theme::dim() },
+                ),
                 Span::raw(format!(
                     "{:<sum_w$} ",
                     truncate_end(&clean(&c.summary), sum_w)
@@ -2874,12 +3031,17 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                     "A  u",
                     "amend last commit / undo last commit (unpushed only)",
                 ),
+                k(
+                    "/",
+                    "Changes: filter (a m d r c kinds · i in · p partly · o out · 0 clear)",
+                ),
                 k("x  X", "discard selected file / all changes (asks first)"),
                 k(
                     "S  z",
                     "stash all changes / list stashes (restore, discard)",
                 ),
                 k("← → h l", "History: move between commits and their files"),
+                k("↑ (violet)", "History: commit not pushed to the remote yet"),
                 k(
                     "i",
                     "History: squash, reorder, reword or drop unpushed commits",

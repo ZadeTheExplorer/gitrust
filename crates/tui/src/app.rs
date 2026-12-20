@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use gitrust_core::accounts::{self, Account, AccountStatus, Provider, RemoteRepo};
+use gitrust_core::branch_list::{self, BranchRow};
 use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::compare::{self, Comparison};
 use gitrust_core::git_ops::{
@@ -161,6 +162,7 @@ pub enum Focus {
     Commit,
     Description,
     RepoFilter,
+    BranchFilter,
 }
 
 /// Everything clickable. Rendering records `(Rect, Action)` pairs and a
@@ -205,6 +207,7 @@ pub enum Action {
     FocusCommit,
     FocusDescription,
     FocusRepoFilter,
+    FocusBranchFilter,
     Commit,
     ToggleAmend,
     Undo,
@@ -441,7 +444,9 @@ pub struct App {
     pub commit_msg: TextInput,
     pub commit_desc: TextInput,
     pub amend: bool,
+    /// Row of [`App::branch_rows`] (headers included).
     pub branches_sel: Sel,
+    pub branch_filter: TextInput,
 
     // Compare
     pub cmp_base: Option<String>,
@@ -562,6 +567,7 @@ impl App {
             commit_desc: TextInput::default(),
             amend: false,
             branches_sel: Sel::default(),
+            branch_filter: TextInput::default(),
             cmp_base: None,
             cmp_head: None,
             comparison: None,
@@ -681,6 +687,7 @@ impl App {
         self.diff = None;
         self.diff_for = None;
         self.branches_sel = Sel::default();
+        self.branch_filter.clear();
         self.cmp_base = compare::default_base(&root);
         self.cmp_head = None;
         self.comparison = None;
@@ -1043,7 +1050,8 @@ impl App {
                     Ok(snap) => {
                         self.sel.retain(&snap.changes);
                         self.files_sel.clamp(snap.changes.len());
-                        self.branches_sel.clamp(snap.branches.len());
+                        // Keep the same branch selected when the list reorders.
+                        let keep = self.selected_branch().map(|b| b.name);
                         let head_changed = self.cmp_head.is_none();
                         if head_changed {
                             self.cmp_head =
@@ -1051,6 +1059,7 @@ impl App {
                         }
                         self.snapshot = Some(snap);
                         self.snapshot_error = None;
+                        self.reselect_branch(keep.as_deref());
                         if self.amend && !self.can_rewrite_head() {
                             self.amend = false;
                         }
@@ -1532,16 +1541,54 @@ impl App {
             .collect()
     }
 
+    /// The Branches tab's rows: section headers and branches matching the
+    /// search box.
+    pub fn branch_rows(&self) -> Vec<BranchRow> {
+        self.snapshot
+            .as_ref()
+            .map(|s| branch_list::branch_rows(&s.branches, &self.branch_filter.value))
+            .unwrap_or_default()
+    }
+
+    /// Row of the named branch in [`App::branch_rows`].
+    pub fn branch_row_of(&self, name: &str) -> Option<usize> {
+        let snap = self.snapshot.as_ref()?;
+        self.branch_rows()
+            .iter()
+            .position(|r| r.branch().is_some_and(|i| snap.branches[i].name == name))
+    }
+
+    /// Select `name` if it is listed, else the nearest branch row.
+    fn reselect_branch(&mut self, name: Option<&str>) {
+        let rows = self.branch_rows();
+        let row = name
+            .and_then(|n| self.branch_row_of(n))
+            .or_else(|| branch_list::nearest_branch_row(&rows, self.branches_sel.selected, 1));
+        match row {
+            Some(r) if r != self.branches_sel.selected => self.branches_sel.set(r),
+            Some(_) => {}
+            None => self.branches_sel = Sel::default(),
+        }
+    }
+
+    /// Move the branch selection by `delta` rows, stepping over headers.
+    fn step_branch(&mut self, delta: isize) {
+        let rows = self.branch_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let target =
+            (self.branches_sel.selected as isize + delta).clamp(0, rows.len() as isize - 1);
+        if let Some(r) = branch_list::nearest_branch_row(&rows, target as usize, delta.signum()) {
+            self.branches_sel.set(r);
+        }
+    }
+
     fn checkout_selected(&mut self) {
         let Some(repo) = self.repo.clone() else {
             return;
         };
-        let Some(b) = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.branches.get(self.branches_sel.selected))
-            .cloned()
-        else {
+        let Some(b) = self.selected_branch() else {
             return;
         };
         if b.is_head {
@@ -1558,11 +1605,13 @@ impl App {
         );
     }
 
-    fn selected_branch(&self) -> Option<git_ops::BranchInfo> {
-        self.snapshot
-            .as_ref()
-            .and_then(|s| s.branches.get(self.branches_sel.selected))
-            .cloned()
+    pub fn selected_branch(&self) -> Option<git_ops::BranchInfo> {
+        let snap = self.snapshot.as_ref()?;
+        let i = self
+            .branch_rows()
+            .get(self.branches_sel.selected)?
+            .branch()?;
+        snap.branches.get(i).cloned()
     }
 
     /// Branch to merge/rebase with: another branch, with a branch checked
@@ -1850,6 +1899,7 @@ impl App {
             Action::FocusCommit => self.focus = Focus::Commit,
             Action::FocusDescription => self.focus = Focus::Description,
             Action::FocusRepoFilter => self.focus = Focus::RepoFilter,
+            Action::FocusBranchFilter => self.focus = Focus::BranchFilter,
             Action::Commit => self.commit(),
             Action::ToggleAmend => {
                 if !self.amend && !self.can_rewrite_head() {
@@ -2127,10 +2177,10 @@ impl App {
             Action::RenameSelected => self.rename_selected(),
             Action::DeleteSelected => self.delete_selected(),
             Action::CompareSelected => {
-                let Some(snap) = &self.snapshot else { return };
-                let Some(b) = snap.branches.get(self.branches_sel.selected) else {
+                let Some(b) = self.selected_branch() else {
                     return;
                 };
+                let Some(snap) = &self.snapshot else { return };
                 self.cmp_head = Some(b.name.clone());
                 if let Some(cur) = snap.head_branch.clone()
                     && cur != b.name
@@ -2283,7 +2333,16 @@ impl App {
                 self.diff_focus = false;
                 self.request_diff(false);
             }
-            ListId::Branches => self.branches_sel.set(i),
+            // Headers aren't selectable.
+            ListId::Branches => {
+                if self
+                    .branch_rows()
+                    .get(i)
+                    .is_some_and(|r| r.branch().is_some())
+                {
+                    self.branches_sel.set(i)
+                }
+            }
             ListId::CompareFiles => {
                 self.cmp_files_sel.set(i);
                 self.request_compare_diff(false);
@@ -2525,6 +2584,9 @@ impl App {
             self.commit_desc.insert_str(s);
         } else if self.focus == Focus::RepoFilter {
             self.repo_filter.insert_str(s);
+        } else if self.focus == Focus::BranchFilter {
+            self.branch_filter.insert_str(s);
+            self.reselect_branch(None);
         }
     }
 
@@ -2599,6 +2661,29 @@ impl App {
                     _ => {
                         if self.repo_filter.handle_key(key) {
                             self.repos_sel.set(0);
+                        }
+                    }
+                }
+                return;
+            }
+            Focus::BranchFilter => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.branch_filter.clear();
+                        self.focus = Focus::None;
+                        let keep = self.selected_branch().map(|b| b.name);
+                        self.reselect_branch(keep.as_deref());
+                    }
+                    KeyCode::Enter => self.checkout_selected(),
+                    KeyCode::Up => self.step_branch(-1),
+                    KeyCode::Down => self.step_branch(1),
+                    KeyCode::PageUp => self.step_branch(-10),
+                    KeyCode::PageDown => self.step_branch(10),
+                    _ => {
+                        if self.branch_filter.handle_key(key) {
+                            // Jump to the first match.
+                            self.branches_sel = Sel::default();
+                            self.reselect_branch(None);
                         }
                     }
                 }
@@ -2718,21 +2803,21 @@ impl App {
                     _ => {}
                 }
             }
-            Tab::Branches => {
-                let len = self.snapshot.as_ref().map_or(0, |s| s.branches.len());
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => self.branches_sel.step(-1, len),
-                    KeyCode::Down | KeyCode::Char('j') => self.branches_sel.step(1, len),
-                    KeyCode::Enter => self.checkout_selected(),
-                    KeyCode::Char('n') => self.do_action(Action::NewBranch),
-                    KeyCode::Char('c') => self.do_action(Action::CompareSelected),
-                    KeyCode::Char('m') => self.do_action(Action::MergeSelected),
-                    KeyCode::Char('R') => self.do_action(Action::RebaseSelected),
-                    KeyCode::F(2) => self.do_action(Action::RenameSelected),
-                    KeyCode::Char('D') | KeyCode::Delete => self.do_action(Action::DeleteSelected),
-                    _ => {}
-                }
-            }
+            Tab::Branches => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.step_branch(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.step_branch(1),
+                KeyCode::PageUp => self.step_branch(-10),
+                KeyCode::PageDown => self.step_branch(10),
+                KeyCode::Char('/') => self.focus = Focus::BranchFilter,
+                KeyCode::Enter => self.checkout_selected(),
+                KeyCode::Char('n') => self.do_action(Action::NewBranch),
+                KeyCode::Char('c') => self.do_action(Action::CompareSelected),
+                KeyCode::Char('m') => self.do_action(Action::MergeSelected),
+                KeyCode::Char('R') => self.do_action(Action::RebaseSelected),
+                KeyCode::F(2) => self.do_action(Action::RenameSelected),
+                KeyCode::Char('D') | KeyCode::Delete => self.do_action(Action::DeleteSelected),
+                _ => {}
+            },
             Tab::Compare => match key.code {
                 KeyCode::Char('s') => self.do_action(Action::SwapSides),
                 KeyCode::Char('v') => {
@@ -3083,6 +3168,7 @@ impl App {
                     Action::FocusCommit
                         | Action::FocusDescription
                         | Action::FocusRepoFilter
+                        | Action::FocusBranchFilter
                         | Action::Commit
                         | Action::ToggleAmend
                 ) {
@@ -3269,10 +3355,10 @@ impl App {
                         &mut self.files_sel,
                         self.snapshot.as_ref().map_or(0, |s| s.changes.len()),
                     ),
-                    ListId::Branches => (
-                        &mut self.branches_sel,
-                        self.snapshot.as_ref().map_or(0, |s| s.branches.len()),
-                    ),
+                    ListId::Branches => {
+                        let n = self.branch_rows().len();
+                        (&mut self.branches_sel, n)
+                    }
                     ListId::CompareFiles | ListId::Ahead | ListId::Behind => {
                         let (f, a, b) = match &self.comparison {
                             Some(Ok(c)) => (c.files.len(), c.ahead.len(), c.behind.len()),

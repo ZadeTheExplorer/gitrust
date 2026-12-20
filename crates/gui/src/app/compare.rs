@@ -610,7 +610,7 @@ impl GitrustApp {
                                 "{} · {} · {}",
                                 &ci.id[..7.min(ci.id.len())],
                                 ci.author,
-                                relative_time(ci.time)
+                                ago(ci.time)
                             );
                             painter.text(
                                 egui::pos2(x, rect.top() + 31.0),

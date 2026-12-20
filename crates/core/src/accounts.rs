@@ -897,7 +897,12 @@ mod tests {
             writeln!(child.stdin.take().unwrap(), "url={url}\n").unwrap();
             String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
         };
-        let env = credential_env("https://gitlab.acme.dev", "oauth2", "test-token-not-real", None);
+        let env = credential_env(
+            "https://gitlab.acme.dev",
+            "oauth2",
+            "test-token-not-real",
+            None,
+        );
         let out = fill("https://gitlab.acme.dev/team/app.git", &env);
         assert!(out.contains("username=oauth2"), "{out}");
         assert!(out.contains("password=test-token-not-real"), "{out}");

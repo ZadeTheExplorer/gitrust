@@ -1407,14 +1407,14 @@ impl GitrustApp {
                     self.sel.toggle_all(&snap.changes);
                 }
             }
-            let mut summary = if included == total {
+            // Filtered: say what the list shows; the box shows what's in.
+            let summary = if filtered {
+                format!("{shown} of {total} shown")
+            } else if included == total {
                 plural(total, "changed file")
             } else {
                 format!("{included} of {}", plural(total, "changed file"))
             };
-            if filtered {
-                summary.push_str(&format!(" · {shown} shown"));
-            }
             ui.label(RichText::new(summary).font(theme::semibold(theme::SIZE_BODY)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if total > 0
@@ -1561,7 +1561,14 @@ impl GitrustApp {
                     self.change_filter.toggle_kind(k);
                 }
             }
-            ui.separator();
+            // Narrow sidebar: put the commit-state chips on their own row
+            // instead of letting them wrap one by one.
+            if ui.max_rect().right() - ui.cursor().min.x < 170.0 {
+                ui.end_row();
+                ui.add_space(8.0);
+            } else {
+                ui.separator();
+            }
             for (p, label, tip) in [
                 (
                     PickFilter::Included,

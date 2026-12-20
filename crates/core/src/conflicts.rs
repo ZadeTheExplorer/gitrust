@@ -54,12 +54,23 @@ impl InProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// Both sides changed the file; git wrote conflict markers.
+    Content,
+    /// One side changed the file, the other deleted it. No markers are
+    /// written, so the user must say when it is resolved.
+    DeletedByOne,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictFile {
     /// Repository-relative path with `/` separators.
     pub path: String,
-    /// The work-tree file no longer has conflict markers (or was deleted).
-    /// Continue stages it as it is.
+    pub kind: ConflictKind,
+    /// A content conflict whose work-tree file no longer has markers.
+    /// Continue stages it as it is. Always false for `DeletedByOne` until
+    /// the user marks it resolved (see [`mark_resolved`]).
     pub resolved: bool,
 }
 
@@ -86,9 +97,11 @@ pub fn conflict_state_of(repo: &Repository) -> Option<ConflictState> {
     let workdir = repo.workdir();
     let files = conflicted_paths(repo)
         .into_iter()
-        .map(|path| ConflictFile {
-            resolved: workdir.is_none_or(|w| !has_markers(&w.join(&path))),
+        .map(|(path, kind)| ConflictFile {
+            resolved: kind == ConflictKind::Content
+                && workdir.is_none_or(|w| !has_markers(&w.join(&path))),
             path,
+            kind,
         })
         .collect();
     Some(ConflictState { op, files })
@@ -99,25 +112,33 @@ pub fn conflict_state(repo_path: &Path) -> Result<Option<ConflictState>> {
     Ok(conflict_state_of(&repo))
 }
 
-fn conflicted_paths(repo: &Repository) -> Vec<String> {
+fn conflicted_paths(repo: &Repository) -> Vec<(String, ConflictKind)> {
     let Ok(index) = repo.index() else {
         return Vec::new();
     };
     if !index.has_conflicts() {
         return Vec::new();
     }
-    let mut out: Vec<String> = index
+    let mut out: Vec<(String, ConflictKind)> = index
         .conflicts()
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|c| {
+            let kind = if c.our.is_some() && c.their.is_some() {
+                ConflictKind::Content
+            } else {
+                ConflictKind::DeletedByOne
+            };
             let entry = c.our.or(c.their).or(c.ancestor)?;
-            Some(String::from_utf8_lossy(&entry.path).replace('\\', "/"))
+            Some((
+                String::from_utf8_lossy(&entry.path).replace('\\', "/"),
+                kind,
+            ))
         })
         .collect();
-    out.sort();
-    out.dedup();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
     out
 }
 
@@ -215,6 +236,30 @@ pub fn continue_op(repo_path: &Path) -> Result<String> {
             }
         }
     }
+}
+
+/// Stages one conflicted file as it is in the work tree (or as deleted if
+/// it is gone), which tells git it is resolved. Needed for modify/delete
+/// conflicts, and as an override when marker detection is wrong.
+pub fn mark_resolved(repo_path: &Path, path: &str) -> Result<String> {
+    let repo = Repository::open(repo_path).map_err(|e| e.to_string())?;
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "Bare repositories are not supported".to_string())?
+        .to_path_buf();
+    let mut index = repo.index().map_err(|e| e.to_string())?;
+    let p = Path::new(path);
+    let kept = workdir.join(p).exists();
+    if kept {
+        index.add_path(p).map_err(|e| e.to_string())?;
+    } else {
+        index.remove_path(p).map_err(|e| e.to_string())?;
+    }
+    index.write().map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Marked {path} resolved ({})",
+        if kept { "kept" } else { "deleted" }
+    ))
 }
 
 /// Aborts the operation and puts the branch back where it started.

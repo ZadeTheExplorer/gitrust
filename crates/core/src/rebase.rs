@@ -415,6 +415,10 @@ mod tests {
         assert!(d.join("f2.txt").exists());
         assert!(!d.join("f3.txt").exists());
         assert!(conflicts::conflict_state(d).unwrap().is_none());
+        // Index and work tree match the new tip exactly.
+        assert_eq!(git(d, &["status", "--porcelain"]), "");
+        assert_eq!(git(d, &["rev-parse", "ORIG_HEAD"]).trim().len(), 40);
+        assert_eq!(git(d, &["log", "-1", "--format=%an", "HEAD~1"]).trim(), "T");
     }
 
     #[test]
@@ -488,6 +492,27 @@ mod tests {
             subjects[1], "b2",
             "reword survives a conflict stop: {subjects:?}"
         );
+    }
+
+    #[test]
+    fn modify_delete_conflict_needs_mark_resolved() {
+        let t = setup(1);
+        let d = t.path();
+        std::fs::write(d.join("new.txt"), "a\n").unwrap();
+        git(d, &["add", "."]);
+        git(d, &["commit", "-q", "-m", "add new"]);
+        std::fs::write(d.join("new.txt"), "b\n").unwrap();
+        git(d, &["commit", "-q", "-am", "edit new"]);
+        let mut plan = load_plan(d).unwrap(); // c0, add new, edit new
+        plan.items[1].action = Action::Drop; // edit applies to a missing file
+        run_plan(d, &plan).unwrap();
+        let st = conflicts::conflict_state(d).unwrap().unwrap();
+        assert_eq!(st.files[0].kind, conflicts::ConflictKind::DeletedByOne);
+        assert!(!st.files[0].resolved, "no markers, but not resolved yet");
+        conflicts::mark_resolved(d, "new.txt").unwrap();
+        conflicts::continue_op(d).unwrap();
+        assert!(conflicts::conflict_state(d).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(d.join("new.txt")).unwrap(), "b\n");
     }
 
     #[test]

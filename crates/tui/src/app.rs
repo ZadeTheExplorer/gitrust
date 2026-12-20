@@ -13,6 +13,7 @@ use gitrust_core::git_ops::{
 };
 use gitrust_core::github::{self, GhRepo, TokenSource};
 use gitrust_core::ide;
+use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
 use gitrust_core::scan::scan_for_repos;
 use gitrust_core::state::{AppState, NoRepoAction, RepoEntry, normalize};
 use gitrust_core::worker::{Event, Job, Op, Worker};
@@ -89,6 +90,7 @@ pub enum HistPane {
 pub enum Confirmed {
     Discard(Vec<String>),
     DropStash(usize),
+    AbortOp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +144,18 @@ pub enum Action {
     OpenStashes,
     StashRestore(usize),
     StashDrop(usize),
+    // Squash / reorder / edit unpushed commits
+    OpenRewrite,
+    RewriteSet(usize, PlanAction),
+    RewriteMove(usize, bool),
+    RewriteReword(usize),
+    RewriteApply,
+    RewriteReset,
+    // Merge / rebase stopped on conflicts
+    OpenConflict(usize),
+    MarkResolved(usize),
+    ContinueOp,
+    AbortOp,
     // Repo browser
     OpenSelectedRepo,
     AddRepo,
@@ -235,7 +249,30 @@ pub enum Modal {
         then: Confirmed,
     },
     Stashes,
+    /// Squash / reorder / edit commits; state lives in `App::rewrite`.
+    Rewrite,
     Help,
+}
+
+/// State of the "edit unpushed commits" modal.
+#[derive(Clone, Debug, Default)]
+pub struct RewriteUi {
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Plan as loaded, for Reset and to tell whether anything changed.
+    pub original: Option<RebasePlan>,
+    pub plan: Option<RebasePlan>,
+    /// Inline editor for a commit's summary line: (row, input).
+    pub reword: Option<(usize, TextInput)>,
+}
+
+impl RewriteUi {
+    pub fn changed(&self) -> bool {
+        match (&self.plan, &self.original) {
+            (Some(p), Some(o)) => !p.is_noop(o),
+            _ => false,
+        }
+    }
 }
 
 /// List selection plus scroll offset. `follow` asks the renderer to scroll
@@ -356,6 +393,9 @@ pub struct App {
     /// A terminal editor (vim, helix…) to run with the TUI suspended.
     pub pending_launch: Option<ide::Launch>,
 
+    pub rewrite: RewriteUi,
+    rewrite_gen: u64,
+
     bg_tx: Sender<Bg>,
     bg_rx: Receiver<Bg>,
 }
@@ -446,6 +486,8 @@ impl App {
             last_click: None,
             diff_height: 20,
             pending_launch: None,
+            rewrite: RewriteUi::default(),
+            rewrite_gen: 0,
             bg_tx,
             bg_rx,
         }
@@ -795,6 +837,7 @@ impl App {
             Confirmed::DropStash(index) => {
                 self.run_op(Op::StashDrop, Job::StashDrop { repo, index })
             }
+            Confirmed::AbortOp => self.run_op(Op::AbortOp, Job::AbortOp { repo }),
         }
     }
 
@@ -954,6 +997,10 @@ impl App {
                         if op == Op::Checkout || op == Op::CreateBranch {
                             self.cmp_head = None; // follow the new HEAD
                         }
+                        if op == Op::RewriteCommits && matches!(self.modal, Some(Modal::Rewrite)) {
+                            self.modal = None;
+                            self.rewrite = RewriteUi::default();
+                        }
                         self.notify(msg, false);
                     }
                     Err(e) => self.notify(format!("{} failed: {e}", op.label()), true),
@@ -984,7 +1031,19 @@ impl App {
                     self.notify(format!("Not a git repository: {e}"), true);
                 }
             },
-            Event::RebasePlan { .. } => {}
+            Event::RebasePlan { generation, result } => {
+                if generation != self.rewrite_gen {
+                    return;
+                }
+                self.rewrite.loading = false;
+                match result {
+                    Ok(plan) => {
+                        self.rewrite.original = Some(plan.clone());
+                        self.rewrite.plan = Some(plan);
+                    }
+                    Err(e) => self.rewrite.error = Some(e),
+                }
+            }
             Event::Cloned(result) => {
                 self.busy = None;
                 self.progress = None;
@@ -1389,6 +1448,123 @@ impl App {
                 }
                 self.run_op(Op::Stash, Job::Stash { repo });
             }
+            Action::OpenRewrite => {
+                let Some(repo) = self.repo.clone() else { return };
+                self.rewrite_gen += 1;
+                self.rewrite = RewriteUi {
+                    loading: true,
+                    ..Default::default()
+                };
+                self.modal = Some(Modal::Rewrite);
+                self.modal_sel = Sel::default();
+                self.worker.run(Job::LoadRebasePlan {
+                    generation: self.rewrite_gen,
+                    repo,
+                });
+            }
+            Action::RewriteSet(i, a) => {
+                self.modal_sel.set(i);
+                if let Some(plan) = &mut self.rewrite.plan
+                    && i < plan.items.len()
+                    && plan.items[i].action != a
+                {
+                    match a {
+                        PlanAction::Squash => plan.squash(i),
+                        other => plan.items[i].action = other,
+                    }
+                }
+            }
+            Action::RewriteMove(i, up) => {
+                if let Some(plan) = &mut self.rewrite.plan
+                    && let Some(to) = plan.move_item(i, up)
+                {
+                    self.modal_sel.set(to);
+                }
+            }
+            Action::RewriteReword(i) => {
+                self.modal_sel.set(i);
+                if let Some(item) = self.rewrite.plan.as_ref().and_then(|p| p.items.get(i))
+                    && item.action == PlanAction::Pick
+                {
+                    self.rewrite.reword = Some((i, TextInput::new(item.summary().to_string())));
+                } else {
+                    self.notify("Only kept (pick) commits can be reworded", true);
+                }
+            }
+            Action::RewriteApply => {
+                let Some(repo) = self.repo.clone() else { return };
+                let Some(plan) = self.rewrite.plan.clone() else { return };
+                if !self.rewrite.changed() {
+                    self.notify("Nothing changed", true);
+                    return;
+                }
+                if let Err(e) = plan.validate() {
+                    self.notify(e, true);
+                    return;
+                }
+                self.run_op(Op::RewriteCommits, Job::RewriteCommits { repo, plan });
+            }
+            Action::RewriteReset => {
+                self.rewrite.plan = self.rewrite.original.clone();
+                self.rewrite.reword = None;
+            }
+            Action::OpenConflict(i) => {
+                let (Some(repo), Some(f)) = (
+                    self.repo.clone(),
+                    self.snapshot
+                        .as_ref()
+                        .and_then(|s| s.in_progress.as_ref())
+                        .and_then(|c| c.files.get(i))
+                        .map(|f| f.path.clone()),
+                ) else {
+                    return;
+                };
+                self.open_in_editor(repo.join(f), None);
+            }
+            Action::MarkResolved(i) => {
+                let (Some(repo), Some(path)) = (
+                    self.repo.clone(),
+                    self.snapshot
+                        .as_ref()
+                        .and_then(|s| s.in_progress.as_ref())
+                        .and_then(|c| c.files.get(i))
+                        .map(|f| f.path.clone()),
+                ) else {
+                    return;
+                };
+                self.run_op(Op::MarkResolved, Job::MarkResolved { repo, path });
+            }
+            Action::ContinueOp => {
+                let Some(repo) = self.repo.clone() else { return };
+                let Some(state) = self.snapshot.as_ref().and_then(|s| s.in_progress.clone()) else {
+                    return;
+                };
+                if state.unresolved() > 0 {
+                    self.notify(
+                        format!("{} file(s) still have conflict markers", state.unresolved()),
+                        true,
+                    );
+                    return;
+                }
+                self.run_op(Op::ContinueOp, Job::ContinueOp { repo });
+            }
+            Action::AbortOp => {
+                let Some(state) = self.snapshot.as_ref().and_then(|s| s.in_progress.clone()) else {
+                    return;
+                };
+                self.confirm(
+                    &format!("Abort {}?", state.op.label().to_lowercase()),
+                    vec![
+                        format!(
+                            "This stops the {} and puts the branch back where it was.",
+                            state.op.label().to_lowercase()
+                        ),
+                        "Conflict resolutions made so far are lost.".into(),
+                    ],
+                    "Abort",
+                    Confirmed::AbortOp,
+                );
+            }
             Action::OpenStashes => {
                 self.modal = Some(Modal::Stashes);
                 self.modal_sel = Sel::default();
@@ -1623,6 +1799,9 @@ impl App {
             ListId::Files | ListId::CompareFiles | ListId::HistoryFiles => self.open_ide_selected(),
             ListId::History => self.hist_pane = HistPane::Files,
             ListId::Branches => self.checkout_selected(),
+            ListId::Modal if matches!(self.modal, Some(Modal::Rewrite)) => {
+                self.do_action(Action::RewriteReword(self.modal_sel.selected))
+            }
             ListId::Modal => self.modal_ok(),
             _ => {}
         }
@@ -1783,6 +1962,12 @@ impl App {
                     self.do_action(Action::StashRestore(s.index));
                 }
             }
+            Modal::Rewrite => {
+                // `modal_ok` took the modal; keep it open while the run is
+                // queued, the OpDone handler closes it on success.
+                self.modal = Some(Modal::Rewrite);
+                self.do_action(Action::RewriteApply);
+            }
             Modal::Settings { .. } | Modal::Help => self.modal = None,
         }
     }
@@ -1790,7 +1975,11 @@ impl App {
     // ---------------------------------------------------------------- keys
 
     pub fn on_paste(&mut self, s: &str) {
-        if let Some(input) = self.modal_input() {
+        if let Some((_, input)) = &mut self.rewrite.reword
+            && matches!(self.modal, Some(Modal::Rewrite))
+        {
+            input.insert_str(&s.replace(['\r', '\n'], " "));
+        } else if let Some(input) = self.modal_input() {
             input.insert_str(s);
             self.modal_sel.set(0);
         } else if self.focus == Focus::Commit {
@@ -1817,6 +2006,7 @@ impl App {
             Some(Modal::Github { .. }) => self.filtered_gh().len(),
             Some(Modal::BranchPicker { .. }) => self.filtered_branches().len(),
             Some(Modal::Stashes) => self.stashes().len(),
+            Some(Modal::Rewrite) => self.rewrite.plan.as_ref().map_or(0, |p| p.items.len()),
             _ => 0,
         }
     }
@@ -1932,6 +2122,8 @@ impl App {
             KeyCode::Char('u') => return self.do_action(Action::Undo),
             KeyCode::Char('S') => return self.do_action(Action::Stash),
             KeyCode::Char('z') => return self.do_action(Action::OpenStashes),
+            KeyCode::F(6) => return self.do_action(Action::ContinueOp),
+            KeyCode::F(7) => return self.do_action(Action::AbortOp),
             _ => {}
         }
         let page = self.diff_height.max(1) as isize;
@@ -2033,6 +2225,7 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => step(self, 1),
                     KeyCode::Home => step(self, -(len.max(nfiles) as isize)),
                     KeyCode::End => step(self, len.max(nfiles) as isize),
+                    KeyCode::Char('i') => self.do_action(Action::OpenRewrite),
                     KeyCode::Left | KeyCode::Char('h') => self.hist_pane = HistPane::Commits,
                     KeyCode::Right | KeyCode::Char('l') => self.hist_pane = HistPane::Files,
                     KeyCode::Enter => match self.hist_pane {
@@ -2057,6 +2250,9 @@ impl App {
             return;
         }
         let len = self.modal_list_len();
+        if matches!(self.modal, Some(Modal::Rewrite)) {
+            return self.on_rewrite_key(key, len);
+        }
         if matches!(self.modal, Some(Modal::Stashes))
             && matches!(key.code, KeyCode::Char('d') | KeyCode::Delete)
         {
@@ -2093,6 +2289,58 @@ impl App {
         {
             self.modal_sel = Sel::default();
             self.modal_sel.follow = true;
+        }
+    }
+
+    fn on_rewrite_key(&mut self, key: KeyEvent, len: usize) {
+        if let Some((row, input)) = &mut self.rewrite.reword {
+            match key.code {
+                KeyCode::Esc => self.rewrite.reword = None,
+                KeyCode::Enter => {
+                    let (row, summary) = (*row, input.value.trim().to_string());
+                    self.rewrite.reword = None;
+                    if summary.is_empty() {
+                        self.notify("The summary cannot be empty", true);
+                    } else if let Some(item) = self
+                        .rewrite
+                        .plan
+                        .as_mut()
+                        .and_then(|p| p.items.get_mut(row))
+                    {
+                        // Replace the first line, keep the body.
+                        let body = item.message.split_once('\n').map(|(_, b)| b).unwrap_or("");
+                        item.message = if body.trim().is_empty() {
+                            format!("{summary}\n")
+                        } else {
+                            format!("{summary}\n{body}")
+                        };
+                    }
+                }
+                _ => {
+                    input.handle_key(key);
+                }
+            }
+            return;
+        }
+        let i = self.modal_sel.selected;
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => self.do_action(Action::ModalCancel),
+            KeyCode::Enter => self.do_action(Action::RewriteApply),
+            KeyCode::Up if shift => self.do_action(Action::RewriteMove(i, true)),
+            KeyCode::Down if shift => self.do_action(Action::RewriteMove(i, false)),
+            KeyCode::Char('K') => self.do_action(Action::RewriteMove(i, true)),
+            KeyCode::Char('J') => self.do_action(Action::RewriteMove(i, false)),
+            KeyCode::Up | KeyCode::Char('k') => self.modal_sel.step(-1, len),
+            KeyCode::Down | KeyCode::Char('j') => self.modal_sel.step(1, len),
+            KeyCode::Char('p') => self.do_action(Action::RewriteSet(i, PlanAction::Pick)),
+            KeyCode::Char('s') => self.do_action(Action::RewriteSet(i, PlanAction::Squash)),
+            KeyCode::Char('d') | KeyCode::Delete => {
+                self.do_action(Action::RewriteSet(i, PlanAction::Drop))
+            }
+            KeyCode::Char('r') | KeyCode::Char('e') => self.do_action(Action::RewriteReword(i)),
+            KeyCode::Char('R') => self.do_action(Action::RewriteReset),
+            _ => {}
         }
     }
 

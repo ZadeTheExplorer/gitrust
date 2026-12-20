@@ -31,6 +31,7 @@ pub enum Op {
     RewriteCommits,
     ContinueOp,
     AbortOp,
+    MarkResolved,
 }
 
 impl Op {
@@ -52,6 +53,7 @@ impl Op {
             Op::RewriteCommits => "Rewriting commits",
             Op::ContinueOp => "Continuing",
             Op::AbortOp => "Aborting",
+            Op::MarkResolved => "Marking resolved",
         }
     }
 
@@ -168,6 +170,11 @@ pub enum Job {
     },
     AbortOp {
         repo: PathBuf,
+    },
+    /// Stage one conflicted file as resolved (modify/delete conflicts).
+    MarkResolved {
+        repo: PathBuf,
+        path: String,
     },
 }
 
@@ -367,6 +374,9 @@ impl Worker {
                     }
                     Job::ContinueOp { repo } => done(Op::ContinueOp, conflicts::continue_op(&repo)),
                     Job::AbortOp { repo } => done(Op::AbortOp, conflicts::abort_op(&repo)),
+                    Job::MarkResolved { repo, path } => {
+                        done(Op::MarkResolved, conflicts::mark_resolved(&repo, &path))
+                    }
                 }
             })
             .expect("spawn worker thread");

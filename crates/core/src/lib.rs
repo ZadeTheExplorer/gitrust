@@ -6,6 +6,7 @@ pub mod git_ops;
 #[cfg(feature = "github")]
 pub mod github;
 pub mod ide;
+pub mod partial;
 pub mod scan;
 pub mod state;
 pub mod worker;

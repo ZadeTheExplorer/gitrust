@@ -17,6 +17,7 @@ use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot,
 };
 use gitrust_core::ide;
+use gitrust_core::logging::FrameStats;
 use gitrust_core::partial::{Check, Reload, Selection};
 use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
 use gitrust_core::text::{ago, plural, split_path};
@@ -148,9 +149,20 @@ struct Toast {
     at: Instant,
 }
 
+/// Command-line inputs for [`GitrustApp::new`].
+pub struct Launch {
+    /// `gitrust <path>` opens/adds this repository.
+    pub repo: Option<String>,
+    /// Performance log folder (`None` = logging off).
+    pub log_dir: Option<PathBuf>,
+    pub log_error: Option<String>,
+}
+
 pub struct GitrustApp {
     persisted: Persisted,
     worker: Worker,
+    log_dir: Option<PathBuf>,
+    frames: FrameStats,
 
     snapshot: Option<Snapshot>,
     snap_gen: u64,
@@ -193,7 +205,7 @@ pub struct GitrustApp {
 }
 
 impl GitrustApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
         theme::apply(&cc.egui_ctx);
         let persisted: Persisted = cc
             .storage
@@ -205,6 +217,9 @@ impl GitrustApp {
                 let ctx = cc.egui_ctx.clone();
                 Worker::new(move || ctx.request_repaint())
             },
+            log_dir: launch.log_dir,
+            // Slow = over one 60 Hz frame; summary once a minute.
+            frames: FrameStats::new(Duration::from_millis(16), Duration::from_secs(60)),
             snapshot: None,
             snap_gen: 0,
             snap_inflight: false,
@@ -242,11 +257,14 @@ impl GitrustApp {
             cmp: compare::CompareState::default(),
         };
         // Allow `gitrust <path>` to open/add a repository directly.
-        if let Some(arg) = std::env::args().nth(1) {
+        if let Some(arg) = launch.repo {
             app.worker.run(Job::AddRepo {
                 path: PathBuf::from(arg),
                 init: false,
             });
+        }
+        if let Some(e) = launch.log_error {
+            app.notify(format!("Logging off: {e}"), true);
         }
         app.refresh();
         app
@@ -411,7 +429,7 @@ impl GitrustApp {
     }
 
     fn handle_events(&mut self) {
-        while let Ok(ev) = self.worker.rx.try_recv() {
+        while let Some((ev, _timing)) = self.worker.try_recv() {
             match ev {
                 Event::Snapshot { generation, result } => {
                     if generation != self.snap_gen {
@@ -1518,6 +1536,33 @@ impl GitrustApp {
                         .color(theme::TEXT_DIM),
                 );
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (text, hover) = match &self.log_dir {
+                    Some(d) => (
+                        "Logging",
+                        format!(
+                            "Performance log: {}\nClick to copy the folder path.",
+                            d.display()
+                        ),
+                    ),
+                    None => (
+                        "Logging off",
+                        "Turned off by --no-log or GITRUST_LOG=off.".into(),
+                    ),
+                };
+                let r = ui
+                    .add(
+                        egui::Label::new(RichText::new(text).small().color(theme::TEXT_DIM))
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(hover);
+                if r.clicked()
+                    && let Some(d) = self.log_dir.clone()
+                {
+                    ui.ctx().copy_text(d.display().to_string());
+                    self.notify("Copied log folder path", false);
+                }
+            });
         });
     }
 
@@ -2369,7 +2414,11 @@ impl GitrustApp {
 }
 
 impl eframe::App for GitrustApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // CPU time of the previous frame: UI + tessellation + render submit.
+        if let Some(secs) = frame.info().cpu_usage {
+            self.frames.frame(Duration::from_secs_f32(secs.max(0.0)));
+        }
         self.handle_events();
 
         // Refresh when the window regains focus (the user may have edited

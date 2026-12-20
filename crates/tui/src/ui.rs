@@ -1043,8 +1043,16 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     }
     f.render_widget(Paragraph::new(lines), inner);
     let y = inner.y + 5;
+    let idle = app.busy.is_none();
+    let can_combine = !b.is_head
+        && idle
+        && app
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.head_branch.is_some() && s.state_note.is_none());
+    let en = |ok: bool| if ok { Btn::Normal } else { Btn::Disabled };
     if y < inner.y + inner.height {
-        let checkout = if b.is_head || app.busy.is_some() {
+        let checkout = if b.is_head || !idle {
             Btn::Disabled
         } else {
             Btn::Primary
@@ -1065,11 +1073,7 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 (
                     "Compare with current",
                     Action::CompareSelected,
-                    if b.is_head {
-                        Btn::Disabled
-                    } else {
-                        Btn::Normal
-                    },
+                    en(!b.is_head),
                 ),
                 ("New branch…", Action::NewBranch, Btn::Normal),
             ],
@@ -1078,9 +1082,41 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     }
     let y = y + 2;
     if y < inner.y + inner.height {
+        cx.buttons(
+            f,
+            Rect::new(inner.x, y, inner.width, 1),
+            &[
+                ("Merge into current", Action::MergeSelected, en(can_combine)),
+                (
+                    "Rebase current onto this…",
+                    Action::RebaseSelected,
+                    en(can_combine),
+                ),
+            ],
+            false,
+        );
+    }
+    let y = y + 2;
+    if y < inner.y + inner.height {
+        cx.buttons(
+            f,
+            Rect::new(inner.x, y, inner.width, 1),
+            &[
+                ("Rename…", Action::RenameSelected, en(!b.is_remote && idle)),
+                (
+                    "Delete…",
+                    Action::DeleteSelected,
+                    en(!b.is_remote && !b.is_head && idle),
+                ),
+            ],
+            false,
+        );
+    }
+    let y = y + 2;
+    if y < inner.y + inner.height {
         f.render_widget(
             Paragraph::new(Line::styled(
-                "Double-click a branch to check it out.",
+                "Double-click to check out · m merge · R rebase · F2 rename · D delete",
                 theme::dim(),
             )),
             Rect::new(inner.x, y, inner.width, 1),
@@ -2195,7 +2231,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             }
         }
         Modal::Help => {
-            let b = centered(area, 78, 34);
+            let b = centered(area, 78, 35);
             let inner = modal_box(f, b, "gitrust TUI: mouse and keys");
             let k = |key: &str, what: &str| {
                 Line::from(vec![
@@ -2228,7 +2264,11 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 k("r  F5", "refresh"),
                 k("e  /  E", "open selected file / repo in your IDE"),
                 k("Enter", "open repo · check out branch · open file"),
-                k("n", "new branch (Branches tab)"),
+                k("n  F2  D", "Branches: new, rename, delete branch"),
+                k(
+                    "m  R",
+                    "Branches: merge into current / rebase current onto it",
+                ),
                 k("c", "compare selected branch with current (Branches)"),
                 k(
                     "s  v  B  H",

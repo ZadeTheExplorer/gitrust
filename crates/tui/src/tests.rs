@@ -599,3 +599,141 @@ fn dump_screens() {
     h.click(|a| *a == Action::GoRepos);
     shot(&mut h, "repos");
 }
+
+#[test]
+fn branch_merge_rebase_rename_and_delete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    let main = git2::Repository::open(&root)
+        .unwrap()
+        .head()
+        .unwrap()
+        .shorthand()
+        .unwrap()
+        .to_string();
+    // feature gets its own commit; main moves on too.
+    create_branch(&root, "feature", true).unwrap();
+    fs::write(root.join("f.txt"), "feature\n").unwrap();
+    commit(&root, &["f.txt".into()], "feature work", false).unwrap();
+    git_ops::checkout_branch(&root, &main, false).unwrap();
+    fs::write(root.join("m.txt"), "main\n").unwrap();
+    commit(&root, &["m.txt".into()], "main work", false).unwrap();
+
+    let mut h = Harness::new(AppState::default());
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    h.click(|a| *a == Action::SetTab(Tab::Branches));
+    let pos = |h: &Harness, name: &str| {
+        h.app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .branches
+            .iter()
+            .position(|b| b.name == name)
+            .unwrap()
+    };
+    let head_parents = || {
+        git2::Repository::open(&root)
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .parent_count()
+    };
+
+    // Check out feature and rebase it onto main (asks first).
+    let i = pos(&h, "feature");
+    h.app.branches_sel.set(i); // a second click would be a double-click
+    h.click(|a| *a == Action::CheckoutSelected);
+    h.wait("on feature", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.head_branch.as_deref() == Some("feature"))
+    });
+    let i = pos(&h, &main);
+    h.app.branches_sel.set(i);
+    h.click(|a| *a == Action::RebaseSelected);
+    assert!(h.screen().contains("Rebase branch?"));
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("rebase", |a| a.busy.is_none());
+    assert!(root.join("m.txt").exists() && root.join("f.txt").exists());
+    assert_eq!(head_parents(), 1, "rebase keeps history linear");
+
+    // Back on main, merge feature with the m key: fast-forward.
+    let i = pos(&h, &main);
+    h.app.branches_sel.set(i);
+    h.click(|a| *a == Action::CheckoutSelected);
+    h.wait("on main", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.head_branch.as_deref() == Some(main.as_str()))
+    });
+    let i = pos(&h, "feature");
+    h.app.branches_sel.set(i);
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    h.wait("merge", |a| a.busy.is_none());
+    assert!(root.join("f.txt").exists(), "feature merged into main");
+    let status = h
+        .app
+        .status
+        .as_ref()
+        .map(|s| s.0.clone())
+        .unwrap_or_default();
+    assert!(
+        status.contains("Fast-forwarded") && status.contains(" ms)"),
+        "{status}"
+    );
+
+    // Rename feature (F2) to topic.
+    let i = pos(&h, "feature");
+    h.app.branches_sel.set(i);
+    h.app
+        .on_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    assert!(matches!(h.app.modal, Some(Modal::Input { .. })));
+    for _ in 0.."feature".len() {
+        h.app
+            .on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    h.typ("topic");
+    h.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    h.wait("rename", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.branches.iter().any(|b| b.name == "topic"))
+    });
+
+    // An unmerged branch: Delete asks, then asks again before losing commits.
+    create_branch(&root, "scratch", true).unwrap();
+    fs::write(root.join("s.txt"), "s\n").unwrap();
+    commit(&root, &["s.txt".into()], "scratch work", false).unwrap();
+    git_ops::checkout_branch(&root, &main, false).unwrap();
+    h.app.do_action(Action::Refresh);
+    h.wait("scratch listed", |a| {
+        a.snapshot
+            .as_ref()
+            .is_some_and(|s| s.branches.iter().any(|b| b.name == "scratch"))
+    });
+    let i = pos(&h, "scratch");
+    h.app.branches_sel.set(i);
+    h.click(|a| *a == Action::DeleteSelected);
+    assert!(h.screen().contains("Delete branch?"));
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("unmerged ask", |a| {
+        a.busy.is_none()
+            && matches!(&a.modal, Some(Modal::Confirm { title, .. }) if title.contains("unmerged"))
+    });
+    h.click(|a| *a == Action::ModalOk);
+    h.wait("deleted", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| !s.branches.iter().any(|b| b.name == "scratch"))
+    });
+}

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::compare::{self, Comparison};
 use gitrust_core::git_ops::{
     self, CommitInfo, FileChange, FileDiff, LineKind, Snapshot, StashInfo, repo_name_from_url,
@@ -89,6 +90,10 @@ pub enum HistPane {
 pub enum Confirmed {
     Discard(Vec<String>),
     DropStash(usize),
+    Rebase(String),
+    DeleteBranch(String),
+    /// The branch has commits found nowhere else; delete anyway.
+    ForceDeleteBranch(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +159,10 @@ pub enum Action {
     NewBranch,
     CheckoutSelected,
     CompareSelected,
+    MergeSelected,
+    RebaseSelected,
+    RenameSelected,
+    DeleteSelected,
     // Compare
     PickSide(Side),
     SwapSides,
@@ -181,6 +190,7 @@ pub enum InputKind {
     CloneUrl,
     CloneDest { url: String },
     NewBranch,
+    RenameBranch { old: String },
     Editor,
     CloneRoot,
     GithubToken,
@@ -795,6 +805,23 @@ impl App {
             Confirmed::DropStash(index) => {
                 self.run_op(Op::StashDrop, Job::StashDrop { repo, index })
             }
+            Confirmed::Rebase(onto) => self.run_op(Op::Rebase, Job::Rebase { repo, onto }),
+            Confirmed::DeleteBranch(name) => self.run_op(
+                Op::DeleteBranch,
+                Job::DeleteBranch {
+                    repo,
+                    name,
+                    force: false,
+                },
+            ),
+            Confirmed::ForceDeleteBranch(name) => self.run_op(
+                Op::DeleteBranch,
+                Job::DeleteBranch {
+                    repo,
+                    name,
+                    force: true,
+                },
+            ),
         }
     }
 
@@ -951,7 +978,7 @@ impl App {
                             self.amend = false;
                             self.focus = Focus::None;
                         }
-                        if op == Op::Checkout || op == Op::CreateBranch {
+                        if matches!(op, Op::Checkout | Op::CreateBranch | Op::RenameBranch) {
                             self.cmp_head = None; // follow the new HEAD
                         }
                         self.notify(msg, false);
@@ -984,6 +1011,28 @@ impl App {
                     self.notify(format!("Not a git repository: {e}"), true);
                 }
             },
+            Event::BranchDeleted(result) => {
+                self.busy = None;
+                self.progress = None;
+                match result {
+                    Ok(DeleteOutcome::Deleted(msg)) => self.notify(msg, false),
+                    Ok(DeleteOutcome::Unmerged { name, commits }) => self.confirm(
+                        "Delete unmerged branch?",
+                        vec![
+                            format!(
+                                "{name} has {commits} commit{} that are not on the current branch or its upstream.",
+                                if commits == 1 { "" } else { "s" }
+                            ),
+                            "Deleting it loses them.".into(),
+                        ],
+                        "Delete anyway",
+                        Confirmed::ForceDeleteBranch(name),
+                    ),
+                    Err(e) => self.notify(format!("Delete failed: {e}"), true),
+                }
+                self.snap_inflight = false;
+                self.refresh();
+            }
             Event::Cloned(result) => {
                 self.busy = None;
                 self.progress = None;
@@ -1188,6 +1237,104 @@ impl App {
                 name: b.name,
                 is_remote: b.is_remote,
             },
+        );
+    }
+
+    fn selected_branch(&self) -> Option<git_ops::BranchInfo> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.branches.get(self.branches_sel.selected))
+            .cloned()
+    }
+
+    /// Branch to merge/rebase with: another branch, with a branch checked
+    /// out and no merge or rebase already open.
+    fn other_branch_for(&mut self, verb: &str) -> Option<(PathBuf, String, String)> {
+        let repo = self.repo.clone()?;
+        let b = self.selected_branch()?;
+        let snap = self.snapshot.as_ref()?;
+        let Some(current) = snap.head_branch.clone() else {
+            self.notify(format!("Check out a branch before you {verb}"), true);
+            return None;
+        };
+        if snap.state_note.is_some() {
+            self.notify("Finish or abort the operation in progress first", true);
+            return None;
+        }
+        if b.is_head {
+            self.notify(
+                format!("Pick another branch to {verb} with {current}"),
+                true,
+            );
+            return None;
+        }
+        Some((repo, b.name, current))
+    }
+
+    fn merge_selected(&mut self) {
+        if let Some((repo, branch, _)) = self.other_branch_for("merge") {
+            self.run_op(Op::Merge, Job::Merge { repo, branch });
+        }
+    }
+
+    fn rebase_selected(&mut self) {
+        let Some((_, onto, current)) = self.other_branch_for("rebase") else {
+            return;
+        };
+        let pushed = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.upstream.is_some() && s.head_pushed);
+        let mut lines = vec![
+            format!("Replay the commits of {current} on top of {onto}?"),
+            "This rewrites those commits.".into(),
+        ];
+        if pushed {
+            lines.push(format!(
+                "{current} is already pushed, so you will have to force push afterwards."
+            ));
+        }
+        self.confirm("Rebase branch?", lines, "Rebase", Confirmed::Rebase(onto));
+    }
+
+    fn rename_selected(&mut self) {
+        let Some(b) = self.selected_branch() else {
+            return;
+        };
+        if b.is_remote {
+            self.notify("Only local branches can be renamed", true);
+            return;
+        }
+        self.open_input(
+            InputKind::RenameBranch {
+                old: b.name.clone(),
+            },
+            &format!("Rename {}", b.name),
+            "New branch name",
+            b.name,
+        );
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(b) = self.selected_branch() else {
+            return;
+        };
+        if b.is_remote {
+            self.notify("Only local branches can be deleted here", true);
+            return;
+        }
+        if b.is_head {
+            self.notify("You can't delete the branch you have checked out", true);
+            return;
+        }
+        self.confirm(
+            "Delete branch?",
+            vec![
+                format!("Delete the local branch {}?", b.name),
+                "Its remote branch, if any, is kept.".into(),
+            ],
+            "Delete",
+            Confirmed::DeleteBranch(b.name),
         );
     }
 
@@ -1471,6 +1618,10 @@ impl App {
                 String::new(),
             ),
             Action::CheckoutSelected => self.checkout_selected(),
+            Action::MergeSelected => self.merge_selected(),
+            Action::RebaseSelected => self.rebase_selected(),
+            Action::RenameSelected => self.rename_selected(),
+            Action::DeleteSelected => self.delete_selected(),
             Action::CompareSelected => {
                 let Some(snap) = &self.snapshot else { return };
                 let Some(b) = snap.branches.get(self.branches_sel.selected) else { return };
@@ -1726,6 +1877,15 @@ impl App {
                         }
                         self.run_op(Op::CreateBranch, Job::CreateBranch { repo, name: v });
                     }
+                    InputKind::RenameBranch { old } => {
+                        let Some(repo) = self.repo.clone() else {
+                            return;
+                        };
+                        if v.is_empty() || v == old {
+                            return;
+                        }
+                        self.run_op(Op::RenameBranch, Job::RenameBranch { repo, old, new: v });
+                    }
                     InputKind::Editor => {
                         self.state.editor = (!v.is_empty()).then_some(v);
                         self.save_state();
@@ -1969,6 +2129,10 @@ impl App {
                     KeyCode::Enter => self.checkout_selected(),
                     KeyCode::Char('n') => self.do_action(Action::NewBranch),
                     KeyCode::Char('c') => self.do_action(Action::CompareSelected),
+                    KeyCode::Char('m') => self.do_action(Action::MergeSelected),
+                    KeyCode::Char('R') => self.do_action(Action::RebaseSelected),
+                    KeyCode::F(2) => self.do_action(Action::RenameSelected),
+                    KeyCode::Char('D') | KeyCode::Delete => self.do_action(Action::DeleteSelected),
                     _ => {}
                 }
             }

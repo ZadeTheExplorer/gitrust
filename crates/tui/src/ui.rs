@@ -1518,6 +1518,14 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 format!("−{}", c.deletions),
                 Style::default().fg(theme::REMOVED),
             ),
+            Span::styled(
+                if c.renames_exact_only {
+                    "  ·  exact renames only"
+                } else {
+                    ""
+                },
+                theme::dim(),
+            ),
         ],
         _ => vec![],
     };

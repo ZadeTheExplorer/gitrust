@@ -40,6 +40,32 @@ pub struct Comparison {
     pub files: Vec<FileStat>,
     pub additions: usize,
     pub deletions: usize,
+    /// Too many added and deleted files to look for edited renames, so only
+    /// exact (unchanged content) renames were detected, as `git diff` does.
+    pub renames_exact_only: bool,
+}
+
+/// Same as git's default `diff.renameLimit`: past `limit²` added×deleted
+/// pairs, only exact renames are looked for. Similarity matching is
+/// quadratic and took over a minute on a big vscode release-branch compare.
+const RENAME_LIMIT: usize = 1_000;
+
+/// Rename detection with git's cut-off. Returns true when it fell back to
+/// exact matches only.
+fn find_renames(diff: &mut git2::Diff<'_>) -> Result<bool> {
+    let (mut added, mut deleted) = (0usize, 0usize);
+    for d in diff.deltas() {
+        match d.status() {
+            Delta::Added => added += 1,
+            Delta::Deleted => deleted += 1,
+            _ => {}
+        }
+    }
+    let exact_only = added.saturating_mul(deleted) > RENAME_LIMIT * RENAME_LIMIT;
+    let mut find = DiffFindOptions::new();
+    find.renames(true).exact_match_only(exact_only);
+    diff.find_similar(Some(&mut find)).map_err(err)?;
+    Ok(exact_only)
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -116,9 +142,7 @@ pub fn compare(repo_path: &Path, base: &str, head: &str) -> Result<Comparison> {
     let mut diff = repo
         .diff_tree_to_tree(Some(&from), Some(&to), Some(&mut opts))
         .map_err(err)?;
-    let mut find = DiffFindOptions::new();
-    find.renames(true);
-    diff.find_similar(Some(&mut find)).map_err(err)?;
+    let renames_exact_only = find_renames(&mut diff)?;
 
     let mut files = Vec::with_capacity(diff.deltas().len());
     let (mut additions, mut deletions) = (0, 0);
@@ -165,6 +189,7 @@ pub fn compare(repo_path: &Path, base: &str, head: &str) -> Result<Comparison> {
         files,
         additions,
         deletions,
+        renames_exact_only,
     })
 }
 
@@ -213,13 +238,30 @@ pub fn default_base(repo_path: &Path) -> Option<String> {
     {
         return Some(t.trim_start_matches("refs/remotes/").to_string());
     }
-    for name in ["main", "master", "develop", "trunk"] {
+    for name in DEFAULT_BASES {
         if repo.find_branch(name, git2::BranchType::Local).is_ok() {
             return Some(name.to_string());
         }
         let remote = format!("origin/{name}");
         if repo.find_branch(&remote, git2::BranchType::Remote).is_ok() {
             return Some(remote);
+        }
+    }
+    None
+}
+
+const DEFAULT_BASES: [&str; 4] = ["main", "master", "develop", "trunk"];
+
+/// [`default_base`] without opening the repository: picks from branch names
+/// the caller already has (e.g. a `Snapshot`), so a UI thread can call it.
+/// `origin/HEAD` is not in a snapshot's list, so the name order decides.
+pub fn default_base_among<'a>(names: impl IntoIterator<Item = &'a str> + Clone) -> Option<String> {
+    for name in DEFAULT_BASES {
+        let remote = format!("origin/{name}");
+        for candidate in [name, remote.as_str()] {
+            if names.clone().into_iter().any(|n| n == candidate) {
+                return Some(candidate.to_string());
+            }
         }
     }
     None
@@ -308,6 +350,19 @@ mod tests {
 
         let d = compare_file_diff(&root, &main, "feature", "a.txt", None).unwrap();
         assert!(d.lines.iter().any(|l| l.text == "TWO"));
+    }
+
+    #[test]
+    fn default_base_among_prefers_local_then_origin() {
+        assert_eq!(
+            default_base_among(["feature", "origin/main", "master"]).as_deref(),
+            Some("origin/main")
+        );
+        assert_eq!(
+            default_base_among(["main", "origin/main"]).as_deref(),
+            Some("main")
+        );
+        assert_eq!(default_base_among(["feature"]), None);
     }
 
     #[test]

@@ -696,7 +696,7 @@ fn to_html(buf: &ratatui::buffer::Buffer) -> String {
         _ => d.to_string(),
     };
     let mut out = String::from(
-        "<html><body style='margin:0;background:#14161b'><pre style='margin:0;padding:8px;\
+        "<html><body style='margin:0;background:#111920'><pre style='margin:0;padding:8px;\
          font:14px/1.2 \"DejaVu Sans Mono\",monospace;color:#d8dbe0'>",
     );
     for y in 0..buf.area.height {
@@ -716,7 +716,7 @@ fn to_html(buf: &ratatui::buffer::Buffer) -> String {
             out.push_str(&format!(
                 "<span style='color:{};background:{};{bold}'>{sym}</span>",
                 hex(c.fg, "#d8dbe0"),
-                hex(c.bg, "#14161b")
+                hex(c.bg, "#111920")
             ));
         }
         out.push('\n');

@@ -1,17 +1,24 @@
-//! "Ember" theme: dark slate surfaces with a warm amber accent.
+//! "Temper" theme.
 //!
-//! Type: Atkinson Hyperlegible Next for the interface and Atkinson
-//! Hyperlegible Mono for code, one family designed for telling similar
-//! glyphs apart (l/1/I, 0/O), which is most of what reading a diff is.
-//! egui's bundled fonts stay behind them as fallbacks for arrows,
-//! symbols and scripts the Atkinson fonts don't cover.
+//! gitrust is named for metal, so the identity comes from steel: when steel
+//! is tempered it takes on heat colours in order (straw, bronze, violet,
+//! blue). Surfaces are cold blued steel; the accent is temper violet, the
+//! colour steel reaches at ~290 °C. Straw marks modified files and bronze
+//! marks conflicts, so the whole status vocabulary comes from the same
+//! sequence, while green/red stay for added/removed because diffs need
+//! that convention.
 //!
-//! Scale (px): 11.5 meta, 13.5 body, 12.5 code, 17 titles.
-//!
-//! Amber means one thing: your work that hasn't left this machine yet.
+//! Violet means one thing: your work that hasn't left this machine yet.
 //! Picked changes (checkboxes, the commit rail in the diff), the commit
 //! button, unpushed commits and the push/publish action. Selection and
-//! hover use neutral surfaces so the accent keeps that meaning.
+//! hover use neutral steel so the accent keeps that meaning.
+//!
+//! Type: Recursive. Its Sans Linear cut sets the interface and its Mono
+//! Linear cut sets code, so UI and diff share one skeleton and differ only
+//! in width. Static instances (CASL 0, CRSV 0), subset to Latin + symbols;
+//! egui's bundled fonts stay behind them as fallbacks.
+//!
+//! Scale (px): 11.5 meta, 13.5 body, 12.5 code, 17 titles.
 
 use std::sync::Arc;
 
@@ -20,30 +27,32 @@ use egui::{
     Visuals,
 };
 
-pub const BG: Color32 = Color32::from_rgb(0x12, 0x14, 0x19);
-pub const PANEL: Color32 = Color32::from_rgb(0x18, 0x1b, 0x21);
-pub const SURFACE: Color32 = Color32::from_rgb(0x20, 0x24, 0x2c);
-pub const SURFACE_HI: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x38);
-pub const BORDER: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x38);
-pub const TEXT: Color32 = Color32::from_rgb(0xe1, 0xe3, 0xe8);
+pub const BG: Color32 = Color32::from_rgb(0x11, 0x19, 0x20);
+pub const PANEL: Color32 = Color32::from_rgb(0x17, 0x21, 0x29);
+pub const SURFACE: Color32 = Color32::from_rgb(0x1f, 0x2b, 0x35);
+pub const SURFACE_HI: Color32 = Color32::from_rgb(0x28, 0x37, 0x43);
+pub const BORDER: Color32 = Color32::from_rgb(0x26, 0x34, 0x40);
+pub const TEXT: Color32 = Color32::from_rgb(0xdd, 0xe6, 0xec);
 /// Secondary text. ~6:1 on PANEL, so it stays readable at 11.5 px.
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x95, 0x9c, 0xa8);
-pub const ACCENT: Color32 = Color32::from_rgb(0xf2, 0xa5, 0x3a);
-pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x5e, 0x42, 0x19);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8d, 0xa0, 0xaf);
+pub const ACCENT: Color32 = Color32::from_rgb(0xa4, 0x8c, 0xff);
+/// Text on a violet fill.
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x15, 0x11, 0x2a);
+pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x3b, 0x31, 0x66);
 
-pub const ADDED: Color32 = Color32::from_rgb(0x57, 0xc9, 0x90);
-pub const REMOVED: Color32 = Color32::from_rgb(0xeb, 0x73, 0x68);
-pub const MODIFIED: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
-pub const RENAMED: Color32 = Color32::from_rgb(0x6c, 0xa8, 0xf0);
-pub const CONFLICT: Color32 = Color32::from_rgb(0xd9, 0x6c, 0xd9);
+pub const ADDED: Color32 = Color32::from_rgb(0x5c, 0xc9, 0x8f);
+pub const REMOVED: Color32 = Color32::from_rgb(0xef, 0x6f, 0x6c);
+pub const MODIFIED: Color32 = Color32::from_rgb(0xd8, 0xb8, 0x66);
+pub const RENAMED: Color32 = Color32::from_rgb(0x6a, 0xa8, 0xe6);
+pub const CONFLICT: Color32 = Color32::from_rgb(0xe0, 0x92, 0x5a);
 
 /// Row tints stay quiet so code keeps its normal ink; the sign column
 /// and the edge bar carry the colour.
-pub const ADDED_BG: Color32 = Color32::from_rgb(0x16, 0x24, 0x1f);
-pub const REMOVED_BG: Color32 = Color32::from_rgb(0x29, 0x1a, 0x1c);
-pub const HUNK_BG: Color32 = Color32::from_rgb(0x1a, 0x1f, 0x29);
+pub const ADDED_BG: Color32 = Color32::from_rgb(0x16, 0x2c, 0x2a);
+pub const REMOVED_BG: Color32 = Color32::from_rgb(0x2c, 0x1f, 0x27);
+pub const HUNK_BG: Color32 = Color32::from_rgb(0x1a, 0x25, 0x33);
 
-/// Font family for titles and emphasis (Atkinson Next SemiBold).
+/// Font family for titles and emphasis (Recursive Sans SemiBold).
 const SEMIBOLD: &str = "semibold";
 const MONO_SEMIBOLD: &str = "mono-semibold";
 
@@ -70,23 +79,23 @@ fn fonts() -> FontDefinitions {
     };
     add(
         &mut f,
-        "atkinson",
-        include_bytes!("../assets/fonts/AtkinsonHyperlegibleNext-Regular.ttf"),
+        "rec-sans",
+        include_bytes!("../assets/fonts/RecursiveSans-Regular.ttf"),
     );
     add(
         &mut f,
-        "atkinson-semibold",
-        include_bytes!("../assets/fonts/AtkinsonHyperlegibleNext-SemiBold.ttf"),
+        "rec-sans-semibold",
+        include_bytes!("../assets/fonts/RecursiveSans-SemiBold.ttf"),
     );
     add(
         &mut f,
-        "atkinson-mono",
-        include_bytes!("../assets/fonts/AtkinsonHyperlegibleMono-Regular.ttf"),
+        "rec-mono",
+        include_bytes!("../assets/fonts/RecursiveMono-Regular.ttf"),
     );
     add(
         &mut f,
-        "atkinson-mono-semibold",
-        include_bytes!("../assets/fonts/AtkinsonHyperlegibleMono-SemiBold.ttf"),
+        "rec-mono-semibold",
+        include_bytes!("../assets/fonts/RecursiveMono-SemiBold.ttf"),
     );
 
     let fallback_prop = f.families[&FontFamily::Proportional].clone();
@@ -97,18 +106,16 @@ fn fonts() -> FontDefinitions {
             .collect()
     };
     f.families
-        .insert(FontFamily::Proportional, chain("atkinson", &fallback_prop));
-    f.families.insert(
-        FontFamily::Monospace,
-        chain("atkinson-mono", &fallback_mono),
-    );
+        .insert(FontFamily::Proportional, chain("rec-sans", &fallback_prop));
+    f.families
+        .insert(FontFamily::Monospace, chain("rec-mono", &fallback_mono));
     f.families.insert(
         FontFamily::Name(SEMIBOLD.into()),
-        chain("atkinson-semibold", &fallback_prop),
+        chain("rec-sans-semibold", &fallback_prop),
     );
     f.families.insert(
         FontFamily::Name(MONO_SEMIBOLD.into()),
-        chain("atkinson-mono-semibold", &fallback_mono),
+        chain("rec-mono-semibold", &fallback_mono),
     );
     f
 }

@@ -170,6 +170,9 @@ pub struct GitrustApp {
     toast: Option<Toast>,
 
     popup: Popup,
+    /// Left edge of the repository and branch crumbs in the header, so
+    /// their lists open right under them.
+    crumb_x: [f32; 2],
     branch_filter: String,
     new_branch: String,
     add_path: String,
@@ -214,6 +217,7 @@ impl GitrustApp {
             progress: None,
             toast: None,
             popup: Popup::None,
+            crumb_x: [8.0, 200.0],
             branch_filter: String::new(),
             new_branch: String::new(),
             add_path: String::new(),
@@ -597,45 +601,39 @@ impl GitrustApp {
 
     // ------------------------------------------------------------------ UI
 
+    /// Header strip: `repository / branch` as a breadcrumb on the left,
+    /// sync actions on the right. The main sync button is filled violet
+    /// only when it sends local work out (Push, Publish).
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing.x = 2.0;
             let repo_label = self
                 .current_repo()
                 .map(Self::repo_name)
                 .unwrap_or_else(|| "Choose a repository".into());
-            if toolbar_button(
-                ui,
-                "Repository",
-                &repo_label,
-                260.0,
-                self.popup == Popup::Repos,
-                true,
-                theme::TEXT,
-            )
-            .clicked()
-            {
+            let r = crumb(ui, None, &repo_label, self.popup == Popup::Repos)
+                .on_hover_text("Switch repository");
+            self.crumb_x[0] = r.rect.left();
+            if r.clicked() {
                 self.popup = if self.popup == Popup::Repos {
                     Popup::None
                 } else {
                     Popup::Repos
                 };
             }
-            ui.separator();
 
             let Some(snap) = &self.snapshot else { return };
+            ui.label(RichText::new("/").size(20.0).color(theme::SURFACE_HI));
             let branch_label = snap.head_desc.clone();
-            if toolbar_button(
+            let r = crumb(
                 ui,
-                "Branch",
+                Some("branch"),
                 &branch_label,
-                240.0,
                 self.popup == Popup::Branches,
-                true,
-                theme::TEXT,
             )
-            .clicked()
-            {
+            .on_hover_text("Switch, create, merge or rebase branches");
+            self.crumb_x[1] = r.rect.left();
+            if r.clicked() {
                 self.popup = if self.popup == Popup::Branches {
                     Popup::None
                 } else {
@@ -643,50 +641,76 @@ impl GitrustApp {
                 };
                 self.branch_filter.clear();
             }
-            ui.separator();
 
             let (caption, label, action) = sync_action(snap);
             let busy_net = matches!(self.busy, Some(Op::Fetch | Op::Pull | Op::Push));
-            let label = if busy_net {
-                self.busy
-                    .map(|b| format!("{}…", b.label()))
-                    .unwrap_or_default()
-            } else {
-                label
-            };
-            let tone = match action {
-                None => theme::TEXT_DIM,
-                Some(Op::Push) => theme::ACCENT,
-                _ => theme::TEXT,
-            };
-            let resp = toolbar_button(ui, caption, &label, 240.0, false, false, tone);
-            if resp.clicked()
-                && !busy_net
-                && self.busy.is_none()
-                && let (Some(action), Some(repo)) =
-                    (action, self.current_repo().map(Path::to_path_buf))
-            {
-                let job = match action {
+            let repo = self.current_repo().map(Path::to_path_buf);
+            let idle = self.busy.is_none();
+            let mut start = None;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(4.0);
+                if busy_net {
+                    let text = self
+                        .busy
+                        .map(|b| format!("{}…", b.label()))
+                        .unwrap_or_default();
+                    ui.label(RichText::new(text).color(theme::TEXT_DIM));
+                    ui.spinner();
+                    return;
+                }
+                match action {
+                    None => {
+                        ui.label(RichText::new(caption).color(theme::TEXT_DIM))
+                            .on_hover_text("Add a remote to this repository to push and pull");
+                    }
+                    Some(op) => {
+                        // Fetch alone is the quiet text button; anything
+                        // else is the main action next to it.
+                        if op != Op::Fetch {
+                            let shares = op == Op::Push;
+                            let text =
+                                RichText::new(&label).font(theme::semibold(theme::SIZE_BODY));
+                            let btn = if shares {
+                                egui::Button::new(text.color(theme::ON_ACCENT)).fill(theme::ACCENT)
+                            } else {
+                                egui::Button::new(text).fill(theme::SURFACE_HI)
+                            };
+                            if ui
+                                .add_enabled(idle, btn.min_size(vec2(0.0, 30.0)))
+                                .on_hover_text(caption)
+                                .clicked()
+                            {
+                                start = Some(op);
+                            }
+                        }
+                        let fetch = egui::Button::new(
+                            RichText::new(if op == Op::Fetch {
+                                label.as_str()
+                            } else {
+                                "Fetch"
+                            })
+                            .color(theme::TEXT_DIM),
+                        )
+                        .frame(false)
+                        .min_size(vec2(0.0, 30.0));
+                        if ui
+                            .add_enabled(idle, fetch)
+                            .on_hover_text("Check the remote for new commits")
+                            .clicked()
+                        {
+                            start = Some(Op::Fetch);
+                        }
+                    }
+                }
+            });
+            if let (Some(op), Some(repo)) = (start, repo) {
+                let job = match op {
                     Op::Pull => Job::Pull { repo },
                     Op::Push => Job::Push { repo },
                     _ => Job::Fetch { repo },
                 };
-                self.start_op(action, job);
-            }
-            if action.is_some() && action != Some(Op::Fetch) && !busy_net {
-                ui.add_space(4.0);
-                if ui
-                    .add_enabled(self.busy.is_none(), egui::Button::new("⟳ Fetch"))
-                    .on_hover_text("Fetch from remote")
-                    .clicked()
-                    && let Some(repo) = self.current_repo().map(Path::to_path_buf)
-                {
-                    self.start_op(Op::Fetch, Job::Fetch { repo });
-                }
-            }
-            if busy_net {
-                ui.add_space(8.0);
-                ui.spinner();
+                self.start_op(op, job);
             }
         });
     }
@@ -701,7 +725,7 @@ impl GitrustApp {
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
-            .fixed_pos(egui::pos2(8.0, 58.0))
+            .fixed_pos(egui::pos2(self.crumb_x[0], 52.0))
             .default_width(380.0)
             .show(ctx, |ui| {
                 ui.set_width(380.0);
@@ -814,7 +838,7 @@ impl GitrustApp {
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
-            .fixed_pos(egui::pos2(270.0, 58.0))
+            .fixed_pos(egui::pos2(self.crumb_x[1], 52.0))
             .show(ctx, |ui| {
                 ui.set_width(360.0);
                 let filter_box = ui.add(
@@ -1123,7 +1147,7 @@ impl GitrustApp {
                     format!("Commit {} to {branch}", plural(included, "file"))
                 };
                 let label = RichText::new(text).strong().color(if can_commit {
-                    Color32::BLACK
+                    theme::ON_ACCENT
                 } else {
                     theme::TEXT_DIM
                 });
@@ -1464,7 +1488,7 @@ impl GitrustApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(button).color(Color32::BLACK))
+                            egui::Button::new(RichText::new(button).color(theme::ON_ACCENT))
                                 .fill(theme::REMOVED),
                         )
                         .clicked()
@@ -1588,7 +1612,7 @@ impl GitrustApp {
                     if ui
                         .add_enabled(
                             ok,
-                            egui::Button::new(RichText::new("Clone").color(Color32::BLACK))
+                            egui::Button::new(RichText::new("Clone").color(theme::ON_ACCENT))
                                 .fill(theme::ACCENT),
                         )
                         .clicked()
@@ -1629,27 +1653,68 @@ impl GitrustApp {
         }
     }
 
+    /// Underline tabs with a change count, on the same 40 px line as the
+    /// diff header.
     fn tab_bar(&mut self, ui: &mut Ui) {
-        ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            for (col, tab, label) in [(0, Tab::Changes, "Changes"), (1, Tab::History, "History")] {
-                let sel = self.tab == tab;
-                let text = RichText::new(label)
-                    .font(theme::semibold(theme::SIZE_BODY))
-                    .color(if sel { theme::TEXT } else { theme::TEXT_DIM });
-                let r = cols[col].add_sized(
-                    vec2(cols[col].available_width(), 28.0),
-                    egui::Button::new(text).fill(if sel {
-                        theme::SURFACE_HI
-                    } else {
-                        theme::PANEL
-                    }),
+        let n_changes = self.snapshot.as_ref().map_or(0, |s| s.changes.len());
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let mut x = bar.left() + 10.0;
+        for (tab, label) in [(Tab::Changes, "Changes"), (Tab::History, "History")] {
+            let sel = self.tab == tab;
+            let font = theme::semibold(theme::SIZE_BODY);
+            let color = if sel { theme::TEXT } else { theme::TEXT_DIM };
+            let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), color));
+            let badge = (tab == Tab::Changes && n_changes > 0).then(|| n_changes.to_string());
+            let badge_w = badge
+                .as_ref()
+                .map_or(0.0, |b| 10.0 + 7.5 * b.len() as f32 + 6.0);
+            let w = galley.size().x + badge_w;
+            let rect = egui::Rect::from_min_size(egui::pos2(x, bar.top()), vec2(w, bar.height()));
+            let resp = ui.interact(rect, ui.scope_id().with(label), Sense::click());
+            let painter = ui.painter();
+            let text_color = if resp.hovered() && !sel {
+                theme::TEXT
+            } else {
+                color
+            };
+            painter.galley_with_override_text_color(
+                egui::pos2(x, bar.center().y - galley.size().y / 2.0),
+                galley.clone(),
+                text_color,
+            );
+            if let Some(b) = badge {
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(x + galley.size().x + 6.0, bar.center().y - 8.0),
+                    vec2(badge_w - 6.0, 16.0),
                 );
-                if r.clicked() {
-                    self.tab = tab;
-                }
+                painter.rect_filled(r, 8.0, theme::SURFACE);
+                painter.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    b,
+                    FontId::monospace(11.0),
+                    theme::TEXT_DIM,
+                );
             }
-        });
+            if sel {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, bar.bottom() - 2.0), vec2(w, 2.0)),
+                    0.0,
+                    theme::TEXT,
+                );
+            }
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.tab = tab;
+            }
+            x += w + 22.0;
+        }
+        ui.painter().line_segment(
+            [bar.left_bottom(), bar.right_bottom()],
+            Stroke::new(1.0, theme::BORDER),
+        );
         if self.tab == Tab::History && self.history_stale() {
             self.load_history();
         }
@@ -1687,7 +1752,7 @@ impl GitrustApp {
                 if ui
                     .add_enabled(
                         can_rewrite && self.busy.is_none(),
-                        egui::Button::new("Squash, reorder or edit unpushed commits…")
+                        egui::Button::new("Edit unpushed commits…")
                             .min_size(vec2(ui.available_width(), 26.0)),
                     )
                     .on_disabled_hover_text(
@@ -1711,6 +1776,14 @@ impl GitrustApp {
         }
         let snap = self.snapshot.as_ref();
         let head_unpushed = snap.is_some_and(|s| !s.head_pushed && s.state_note.is_none());
+        // With an upstream, the newest `ahead` commits are the unpushed ones.
+        let unpushed = snap.map_or(0, |s| {
+            if s.upstream.is_some() {
+                s.ahead
+            } else {
+                usize::from(!s.head_pushed)
+            }
+        });
         let row_h = 46.0;
         let mut clicked = None;
         let mut copy = None;
@@ -1759,7 +1832,7 @@ impl GitrustApp {
                         theme::TEXT_DIM,
                     );
                     // Amber = local work that hasn't been pushed yet.
-                    if idx == 0 && head_unpushed {
+                    if idx < unpushed {
                         painter.text(
                             egui::pos2(m.right() + 10.0, m.center().y),
                             Align2::LEFT_CENTER,
@@ -1891,7 +1964,7 @@ impl GitrustApp {
                     if ui
                         .add_enabled(
                             idle && unresolved == 0,
-                            egui::Button::new(RichText::new("Continue").color(Color32::BLACK))
+                            egui::Button::new(RichText::new("Continue").color(theme::ON_ACCENT))
                                 .fill(theme::ACCENT),
                         )
                         .on_disabled_hover_text("Resolve every file first")
@@ -2034,7 +2107,7 @@ impl GitrustApp {
                     if ui
                         .add_enabled(
                             invalid.is_none() && !noop && self.busy.is_none(),
-                            egui::Button::new(RichText::new(label).color(Color32::BLACK)).fill(theme::ACCENT),
+                            egui::Button::new(RichText::new(label).color(theme::ON_ACCENT)).fill(theme::ACCENT),
                         )
                         .clicked()
                     {
@@ -2214,7 +2287,7 @@ impl eframe::App for GitrustApp {
         let ctx = ui.ctx().clone();
 
         Panel::top("toolbar")
-            .exact_size(52.0)
+            .exact_size(48.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
@@ -2307,14 +2380,10 @@ fn kind_color(k: ChangeKind) -> Color32 {
 /// Picks the primary sync action for the toolbar, GitHub-Desktop style.
 fn sync_action(snap: &Snapshot) -> (&'static str, String, Option<Op>) {
     if !snap.has_remote {
-        return ("No remote", "Local only".into(), None);
+        return ("No remote, local only", String::new(), None);
     }
     if snap.head_branch.is_some() && snap.upstream.is_none() {
-        return (
-            "Not on remote yet",
-            "Publish branch ↑".into(),
-            Some(Op::Push),
-        );
+        return ("Not on remote yet", "Publish branch".into(), Some(Op::Push));
     }
     if snap.behind > 0 {
         let extra = if snap.ahead > 0 {
@@ -2335,73 +2404,67 @@ fn sync_action(snap: &Snapshot) -> (&'static str, String, Option<Op>) {
             Some(Op::Push),
         );
     }
-    ("In sync", "Fetch origin".into(), Some(Op::Fetch))
+    (
+        "Up to date with the remote",
+        "Fetch".into(),
+        Some(Op::Fetch),
+    )
 }
 
-/// A two-line toolbar control: caption above, value below. `menu` draws
-/// the ▾ only when clicking opens a list, so a plain action never
-/// pretends to be a dropdown. `tone` colours the value (amber for an
-/// action that sends local work out, dim when there is nothing to do).
-fn toolbar_button(
-    ui: &mut Ui,
-    caption: &str,
-    value: &str,
-    width: f32,
-    open: bool,
-    menu: bool,
-    tone: Color32,
-) -> egui::Response {
-    let clickable = tone != theme::TEXT_DIM;
-    let sense = if clickable {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.0), sense);
+/// One part of the header breadcrumb: optional small caption, the value
+/// in SemiBold, and a ▾ because clicking opens a list.
+fn crumb(ui: &mut Ui, caption: Option<&str>, value: &str, open: bool) -> egui::Response {
+    let value = clip(value, 40);
+    let font = theme::semibold(15.0);
+    let cap_font = FontId::proportional(theme::SIZE_META);
+    let (cap_w, val_w) = ui.fonts_mut(|f| {
+        (
+            caption.map_or(0.0, |c| {
+                f.layout_no_wrap(c.to_owned(), cap_font.clone(), theme::TEXT_DIM)
+                    .size()
+                    .x
+                    + 6.0
+            }),
+            f.layout_no_wrap(value.clone(), font.clone(), theme::TEXT)
+                .size()
+                .x,
+        )
+    });
+    let w = 10.0 + cap_w + val_w + 8.0 + 10.0 + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
     let painter = ui.painter_at(rect);
     if open {
-        painter.rect_filled(rect, 4.0, theme::SURFACE_HI);
-    } else if resp.hovered() && clickable {
-        painter.rect_filled(rect, 4.0, theme::SURFACE);
+        painter.rect_filled(rect, 6.0, theme::SURFACE_HI);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 6.0, theme::SURFACE);
     }
-    let x = rect.left() + 12.0;
+    let y = rect.center().y;
+    let mut x = rect.left() + 10.0;
+    if let Some(c) = caption {
+        painter.text(
+            egui::pos2(x, y + 1.0),
+            Align2::LEFT_CENTER,
+            c,
+            cap_font,
+            theme::TEXT_DIM,
+        );
+        x += cap_w;
+    }
     painter.text(
-        egui::pos2(x, rect.top() + 13.0),
+        egui::pos2(x, y),
         Align2::LEFT_CENTER,
-        caption,
+        &value,
+        font,
+        theme::TEXT,
+    );
+    painter.text(
+        egui::pos2(x + val_w + 10.0, y),
+        Align2::LEFT_CENTER,
+        "▾",
         FontId::proportional(11.0),
         theme::TEXT_DIM,
     );
-    // Clip long names.
-    let max_chars = ((width - 40.0) / 8.0) as usize;
-    let shown: String = if value.chars().count() > max_chars {
-        let mut s: String = value.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('…');
-        s
-    } else {
-        value.to_string()
-    };
-    painter.text(
-        egui::pos2(x, rect.top() + 30.0),
-        Align2::LEFT_CENTER,
-        shown,
-        theme::semibold(14.5),
-        tone,
-    );
-    if menu {
-        painter.text(
-            egui::pos2(rect.right() - 14.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            "▾",
-            FontId::proportional(12.0),
-            theme::TEXT_DIM,
-        );
-    }
-    if clickable {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -2456,7 +2519,7 @@ fn format_time(t: i64) -> String {
 
 /// Avoid closing a popup on the same click that opened it from the toolbar.
 fn pointer_below_toolbar(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| p.y > 56.0))
+    ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| p.y > 48.0))
 }
 
 /// A click in the diff gutter that changes what gets committed.
@@ -2604,7 +2667,18 @@ fn draw_diff(
             });
         }
     });
-    ui.add_space(4.0);
+    // Hairline seam under the header, level with the sidebar tabs' seam.
+    ui.add_space(6.0);
+    let y = ui.cursor().top();
+    let r = ui.max_rect();
+    ui.painter().line_segment(
+        [
+            egui::pos2(r.left() - 8.0, y),
+            egui::pos2(r.right() + 8.0, y),
+        ],
+        Stroke::new(1.0, theme::BORDER),
+    );
+    ui.add_space(6.0);
 
     if diff.binary {
         ui.centered_and_justified(|ui| {

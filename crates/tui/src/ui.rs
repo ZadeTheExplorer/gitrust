@@ -85,14 +85,14 @@ impl Cx {
                 .add_modifier(Modifier::BOLD),
             (Btn::Primary, true) => Style::default()
                 .fg(theme::BG)
-                .bg(theme::MODIFIED)
+                .bg(theme::ACCENT_HI)
                 .add_modifier(Modifier::BOLD),
             (Btn::Active, _) => Style::default()
-                .fg(theme::ACCENT)
-                .bg(theme::ACCENT_DIM)
+                .fg(theme::TEXT)
+                .bg(theme::BORDER)
                 .add_modifier(Modifier::BOLD),
             (Btn::Normal, false) => Style::default().fg(theme::TEXT).bg(theme::SURFACE_HI),
-            (Btn::Normal, true) => Style::default().fg(theme::ACCENT).bg(theme::ACCENT_DIM),
+            (Btn::Normal, true) => Style::default().fg(theme::TEXT).bg(theme::BORDER),
         };
         f.render_widget(Paragraph::new(Span::styled(text, style)), r);
         if kind != Btn::Disabled {
@@ -159,11 +159,7 @@ fn pane(title: impl Into<Line<'static>>, focused: bool) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if focused {
-            theme::ACCENT
-        } else {
-            theme::BORDER
-        }))
+        .border_style(Style::default().fg(if focused { theme::FOCUS } else { theme::BORDER }))
         .title(title)
         .style(Style::default().bg(theme::PANEL).fg(theme::TEXT))
 }
@@ -296,10 +292,7 @@ fn diff_view(
             let mut spans = vec![
                 Span::raw(" "),
                 Span::styled(dir.to_string(), theme::dim()),
-                Span::styled(
-                    file.to_string(),
-                    theme::accent().add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(file.to_string(), theme::title()),
             ];
             if !d.binary {
                 let (a, r) = d.stats();
@@ -315,7 +308,7 @@ fn diff_view(
             spans.push(Span::raw(" "));
             Line::from(spans)
         }
-        _ => Line::styled(" Diff ", theme::accent()),
+        _ => Line::styled(" Diff ", theme::title()),
     };
     let focused = pick.is_some_and(|p| p.cursor.is_some());
     let mut block = pane(title, focused);
@@ -454,7 +447,7 @@ fn diff_view(
         let gutter_style = if is_cursor {
             Style::default()
                 .fg(theme::BG)
-                .bg(theme::ACCENT)
+                .bg(theme::FOCUS)
                 .add_modifier(Modifier::BOLD)
         } else {
             theme::dim()
@@ -475,7 +468,7 @@ fn diff_view(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)
                 .end_symbol(None)
-                .thumb_style(Style::default().fg(theme::ACCENT))
+                .thumb_style(Style::default().fg(theme::TEXT_DIM))
                 .track_style(Style::default().fg(theme::SURFACE)),
             area,
             &mut sb,
@@ -584,8 +577,8 @@ fn draw_status(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
     let left_w = area.width.saturating_sub(hint_w + 1);
     let left = if let Some(p) = &app.progress {
         Line::from(vec![
-            Span::styled(" ⟳ ", theme::accent()),
-            Span::styled(clean(p), theme::accent()),
+            Span::styled(" ⟳ ", theme::dim()),
+            Span::styled(clean(p), theme::dim()),
         ])
     } else if let Some((m, err, _)) = &app.status {
         Line::styled(
@@ -621,7 +614,7 @@ fn draw_repos(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         header,
     );
     let title = Line::from(vec![
-        Span::styled(" ◆ gitrust ", theme::accent().add_modifier(Modifier::BOLD)),
+        Span::styled(" gitrust ", theme::title()),
         Span::styled("Repositories", theme::bold()),
     ]);
     f.render_widget(Paragraph::new(title), header);
@@ -684,7 +677,7 @@ fn draw_repos(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let block = pane(
         Line::from(vec![Span::styled(
             format!(" {} repositories ", repos.len()),
-            theme::accent(),
+            theme::title(),
         )]),
         true,
     );
@@ -737,7 +730,7 @@ fn draw_repos(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             let path = display_path(&r.path);
             let path_w = (inner.width as usize).saturating_sub(name_w + 18);
             Line::from(vec![
-                Span::styled(marker, theme::accent()),
+                Span::styled(marker, theme::title()),
                 Span::styled(
                     format!("{:<name_w$}", truncate(&r.name(), name_w)),
                     if missing {
@@ -790,16 +783,11 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut spans = vec![
-        Span::styled(" ◆ ", theme::accent().add_modifier(Modifier::BOLD)),
-        Span::styled(name, theme::bold()),
-    ];
+    let mut spans = vec![Span::raw(" "), Span::styled(name, theme::title())];
     let (mut ahead, mut behind, mut has_remote) = (0, 0, false);
     if let Some(s) = &app.snapshot {
-        spans.push(Span::styled(
-            format!("  ⎇ {}", clean(&s.head_desc)),
-            theme::accent(),
-        ));
+        spans.push(Span::styled(" / ", theme::dim()));
+        spans.push(Span::styled(clean(&s.head_desc), theme::title()));
         if s.upstream.is_some() {
             spans.push(Span::styled(
                 format!(" ↑{} ↓{}", s.ahead, s.behind),
@@ -835,7 +823,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         ("Repos", Action::GoRepos, Btn::Normal),
         ("Refresh", Action::Refresh, Btn::Normal),
         ("Fetch", Action::Fetch, net(false)),
-        (pull_label.as_str(), Action::Pull, net(behind > 0)),
+        (pull_label.as_str(), Action::Pull, net(false)),
         (push_label.as_str(), Action::Push, net(ahead > 0)),
         ("Open in IDE", Action::OpenIdeRepo, Btn::Normal),
         ("?", Action::Help, Btn::Normal),
@@ -856,8 +844,8 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let mut x = tabs.x + 1;
     for t in Tab::ALL {
         let count = match (t, &app.snapshot) {
-            (Tab::Changes, Some(s)) => format!(" ({})", s.changes.len()),
-            (Tab::Branches, Some(s)) => format!(" ({})", s.branches.len()),
+            (Tab::Changes, Some(s)) => format!(" {}", s.changes.len()),
+            (Tab::Branches, Some(s)) => format!(" {}", s.branches.len()),
             _ => String::new(),
         };
         let label = format!(" {}{count} ", t.label());
@@ -868,7 +856,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         let r = Rect::new(x, tabs.y, w, 1);
         let style = if app.tab == t {
             Style::default()
-                .fg(theme::ACCENT)
+                .fg(theme::TEXT)
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else if cx.hovered(r) {
             Style::default().fg(theme::TEXT).bg(theme::SURFACE)
@@ -1046,7 +1034,7 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let included = app.sel.included_count(&changes);
     let partial = app.sel.partial_count();
     let block = pane(
-        Line::styled(" Changes ", theme::accent()),
+        Line::styled(" Changes ", theme::title()),
         app.focus == Focus::None,
     );
     let inner = block.inner(files_area);
@@ -1147,7 +1135,7 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     } else {
         format!(" Commit to {} ", clean(&branch))
     };
-    let block = pane(Line::styled(title, theme::accent()), focused);
+    let block = pane(Line::styled(title, theme::title()), focused);
     let inner = block.inner(commit_area);
     f.render_widget(block, commit_area);
     if inner.height >= 4 {
@@ -1276,7 +1264,7 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .as_ref()
         .map(|s| s.branches.clone())
         .unwrap_or_default();
-    let block = pane(Line::styled(" Branches ", theme::accent()), true);
+    let block = pane(Line::styled(" Branches ", theme::title()), true);
     let inner = block.inner(left);
     f.render_widget(block, left);
     let w = inner.width as usize;
@@ -1284,14 +1272,14 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .iter()
         .map(|b| {
             let style = if b.is_head {
-                theme::accent().add_modifier(Modifier::BOLD)
+                theme::title()
             } else if b.is_remote {
                 theme::dim()
             } else {
                 Style::default()
             };
             Line::from(vec![
-                Span::styled(if b.is_head { "● " } else { "  " }, theme::accent()),
+                Span::styled(if b.is_head { "● " } else { "  " }, theme::title()),
                 Span::styled(truncate(&clean(&b.name), w.saturating_sub(3)), style),
             ])
         })
@@ -1300,7 +1288,7 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     list(f, cx, inner, rows, &mut sel, ListId::Branches, true);
     app.branches_sel = sel;
 
-    let block = pane(Line::styled(" Branch ", theme::accent()), false);
+    let block = pane(Line::styled(" Branch ", theme::title()), false);
     let inner = block.inner(right);
     f.render_widget(block, right);
     let Some(b) = branches.get(app.branches_sel.selected) else {
@@ -1314,7 +1302,7 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         return;
     };
     let mut lines = vec![
-        Line::styled(clean(&b.name), theme::bold().fg(theme::ACCENT)),
+        Line::styled(clean(&b.name), theme::title()),
         Line::styled(
             if b.is_remote {
                 "Remote-tracking branch"
@@ -1328,7 +1316,7 @@ fn draw_branches(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         lines.push(Line::styled(format!("Tracks {u}"), theme::dim()));
     }
     if b.is_head {
-        lines.push(Line::styled("Checked out", theme::accent()));
+        lines.push(Line::styled("Checked out", theme::title()));
     }
     f.render_widget(Paragraph::new(lines), inner);
     let y = inner.y + 5;
@@ -1422,7 +1410,7 @@ fn commit_rows(commits: &[CommitInfo], width: usize) -> Vec<Line<'static>> {
             let sum_w = width.saturating_sub(8 + author_w + when_w + 3);
             let summary: String = clean(&c.summary).chars().take(sum_w).collect();
             Line::from(vec![
-                Span::styled(format!("{} ", &c.id[..7.min(c.id.len())]), theme::accent()),
+                Span::styled(format!("{} ", &c.id[..7.min(c.id.len())]), theme::dim()),
                 Span::raw(format!("{summary:<sum_w$} ")),
                 Span::styled(
                     format!("{:<author_w$} ", truncate(&clean(&c.author), author_w)),
@@ -1502,7 +1490,7 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     ) + 2;
 
     let summary: Vec<Span> = match &app.comparison {
-        _ if app.cmp_loading => vec![Span::styled("comparing…", theme::accent())],
+        _ if app.cmp_loading => vec![Span::styled("comparing…", theme::dim())],
         Some(Ok(c)) => vec![
             Span::styled(
                 format!(
@@ -1600,7 +1588,7 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     match app.cmp_view {
         CompareView::Files => {
             let [left, right] = split_lr(body);
-            let block = pane(Line::styled(" Changed files ", theme::accent()), true);
+            let block = pane(Line::styled(" Changed files ", theme::title()), true);
             let inner = block.inner(left);
             f.render_widget(block, left);
             if cmp.files.is_empty() {
@@ -1693,7 +1681,7 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                     ListId::Behind,
                 ),
             ] {
-                let block = pane(Line::styled(title, theme::accent()), false);
+                let block = pane(Line::styled(title, theme::title()), false);
                 let inner = block.inner(area);
                 f.render_widget(block, area);
                 if commits.is_empty() {
@@ -1720,7 +1708,7 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
 fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let [left, right] = split_lr(area);
     let commits_active = app.hist_pane == HistPane::Commits;
-    let block = pane(Line::styled(" History ", theme::accent()), commits_active);
+    let block = pane(Line::styled(" History ", theme::title()), commits_active);
     let inner = block.inner(left);
     f.render_widget(block, left);
     // "Edit commits" button on the pane's top border.
@@ -1772,7 +1760,7 @@ fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             let when = ago(c.time);
             let sum_w = w.saturating_sub(9 + when.chars().count() + 1);
             Line::from(vec![
-                Span::styled(format!("{} ", &c.id[..7.min(c.id.len())]), theme::accent()),
+                Span::styled(format!("{} ", &c.id[..7.min(c.id.len())]), theme::dim()),
                 Span::raw(format!(
                     "{:<sum_w$} ",
                     truncate_end(&clean(&c.summary), sum_w)
@@ -1818,7 +1806,7 @@ fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     let block = pane(
         Line::styled(
             format!(" Commit {} ", &c.id[..8.min(c.id.len())]),
-            theme::accent(),
+            theme::title(),
         ),
         files_active,
     );
@@ -1986,11 +1974,8 @@ fn modal_box(f: &mut Frame, area: Rect, title: &str) -> Rect {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(theme::accent())
-        .title(Line::styled(
-            format!(" {title} "),
-            theme::accent().add_modifier(Modifier::BOLD),
-        ))
+        .border_style(Style::default().fg(theme::FOCUS))
+        .title(Line::styled(format!(" {title} "), theme::title()))
         .style(Style::default().bg(theme::SURFACE).fg(theme::TEXT));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -2201,7 +2186,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             }
             match state {
                 RemoteState::Loading => f.render_widget(
-                    Paragraph::new(Line::styled("Loading your repositories…", theme::accent())),
+                    Paragraph::new(Line::styled("Loading your repositories…", theme::dim())),
                     body,
                 ),
                 RemoteState::NoAccount | RemoteState::Error(_) => {
@@ -2659,7 +2644,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             let inner = modal_box(f, b, "gitrust TUI: mouse and keys");
             let k = |key: &str, what: &str| {
                 Line::from(vec![
-                    Span::styled(format!("{key:<18}"), theme::accent()),
+                    Span::styled(format!("{key:<18}"), theme::title()),
                     Span::raw(what.to_string()),
                 ])
             };

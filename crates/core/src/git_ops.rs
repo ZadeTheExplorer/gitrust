@@ -2,7 +2,7 @@
 //! it can run on any background thread (git2 handles are not `Sync`).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::partial::PartialFile;
 use git2::{
@@ -739,13 +739,13 @@ pub fn create_branch(repo_path: &Path, name: &str, checkout: bool) -> Result<Str
 /// Progress sink for network operations.
 pub type Progress<'a> = &'a dyn Fn(String);
 
-pub(crate) fn callbacks<'a>(
-    config: Option<git2::Config>,
-    progress: Progress<'a>,
-) -> RemoteCallbacks<'a> {
+/// `dir`: the repository (or, for a clone, the destination's parent), so
+/// the user's repo-local git config applies when asking credential helpers.
+pub(crate) fn callbacks<'a>(dir: Option<&Path>, progress: Progress<'a>) -> RemoteCallbacks<'a> {
+    let dir = dir.map(Path::to_path_buf);
     let mut attempts = 0u32;
-    let mut tried_helper = false;
     let mut tried_token = false;
+    let mut tried_helper = false;
     let mut cb = RemoteCallbacks::new();
     cb.credentials(move |url, username, allowed| {
         attempts += 1;
@@ -772,21 +772,21 @@ pub(crate) fn callbacks<'a>(
             }
         }
         if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) {
-            // The user's own credential helper first. If it has nothing, or
-            // libgit2 comes back because its answer was rejected, fall back
-            // to the token of a gitrust account for this host.
-            if !tried_helper {
-                tried_helper = true;
-                if let Some(cfg) = &config
-                    && let Ok(c) = git2::Cred::credential_helper(cfg, url, username)
-                {
-                    return Ok(c);
-                }
-            }
+            // A server the user signed in to: its token first. They gave it
+            // to us for exactly this, and asking the credential helper first
+            // made Git Credential Manager prompt on every push and pull.
             if !tried_token {
                 tried_token = true;
                 if let Some((user, token)) = crate::accounts::https_credentials(url, username) {
                     return git2::Cred::userpass_plaintext(&user, &token);
+                }
+            }
+            // Then whatever the user's credential helpers already store,
+            // asked through git itself and never interactively.
+            if !tried_helper {
+                tried_helper = true;
+                if let Some((user, pass)) = credential_fill(dir.as_deref(), url, username) {
+                    return git2::Cred::userpass_plaintext(&user, &pass);
                 }
             }
         }
@@ -814,6 +814,65 @@ pub(crate) fn callbacks<'a>(
     cb
 }
 
+/// Asks the user's git credential helpers for a stored login with
+/// `git credential fill`, without letting any of them prompt.
+///
+/// libgit2's own helper support (`Cred::credential_helper`) runs helpers
+/// through `sh`, which Windows usually lacks, never tells the helper a
+/// login worked, and lets Git Credential Manager open its sign-in window.
+/// So it prompted on every operation and nothing was ever remembered.
+/// Going through `git` uses the same helper setup the CLI uses, and
+/// `GCM_INTERACTIVE=never` keeps GCM quiet; real interactive sign-in is
+/// left to the CLI fallback, where git stores what the user enters.
+fn credential_fill(
+    dir: Option<&Path>,
+    url: &str,
+    username: Option<&str>,
+) -> Option<(String, String)> {
+    use std::io::Write;
+    let mut cmd = Command::new("git");
+    if let Some(d) = dir {
+        cmd.arg("-C").arg(d);
+    }
+    cmd.args(["credential", "fill"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        // An empty askpass makes git skip GIT_ASKPASS / SSH_ASKPASS popups.
+        .env("GIT_ASKPASS", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    {
+        let mut stdin = child.stdin.take()?;
+        let _ = writeln!(stdin, "url={url}");
+        if let Some(u) = username.filter(|u| !u.is_empty()) {
+            let _ = writeln!(stdin, "username={u}");
+        }
+        let _ = writeln!(stdin);
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+            .map(str::to_string)
+    };
+    match (field("username"), field("password")) {
+        (Some(u), Some(p)) if !p.is_empty() => Some((u, p)),
+        _ => None,
+    }
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -834,6 +893,27 @@ pub(crate) fn should_fallback(e: &git2::Error) -> bool {
 
 pub(crate) fn git_cli(repo_path: &Path, args: &[&str]) -> Result<String> {
     git_cli_env(repo_path, args, &[])
+}
+
+/// Runs a network `git` command (fetch/pull/push/clone) against `url`, with
+/// the signed-in account's token when one serves that URL.
+fn git_cli_net(repo_path: &Path, url: Option<&str>, args: &[&str]) -> Result<String> {
+    let env = url
+        .map(crate::accounts::cli_credential_env)
+        .unwrap_or_default();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    git_cli_env(repo_path, args, &env)
+}
+
+/// URL `git` talks to for this remote (push URL for pushes).
+fn remote_url(repo: &Repository, name: &str, push: bool) -> Option<String> {
+    let r = repo.find_remote(name).ok()?;
+    let push_url = if push {
+        r.pushurl().ok().flatten()
+    } else {
+        None
+    };
+    push_url.or_else(|| r.url().ok()).map(str::to_string)
 }
 
 /// Runs the user's `git` with extra environment variables. Returns stderr
@@ -897,7 +977,7 @@ fn fetch_native(
 ) -> std::result::Result<(), git2::Error> {
     let mut remote = repo.find_remote(remote_name)?;
     let mut fo = FetchOptions::new();
-    fo.remote_callbacks(callbacks(repo.config().ok(), progress));
+    fo.remote_callbacks(callbacks(repo.workdir().or(Some(repo.path())), progress));
     fo.download_tags(git2::AutotagOption::Auto);
     fo.prune(git2::FetchPrune::On);
     let refspecs: [&str; 0] = [];
@@ -912,7 +992,8 @@ pub fn fetch(repo_path: &Path, progress: Progress) -> Result<String> {
         Ok(()) => Ok(format!("Fetched {remote}")),
         Err(e) if should_fallback(&e) => {
             progress(format!("Retrying fetch with git CLI ({})", e.message()));
-            git_cli(repo_path, &["fetch", "--prune", &remote])
+            let url = remote_url(&repo, &remote, false);
+            git_cli_net(repo_path, url.as_deref(), &["fetch", "--prune", &remote])
                 .map(|_| format!("Fetched {remote} (git CLI)"))
         }
         Err(e) => Err(err(e)),
@@ -939,8 +1020,13 @@ pub fn pull(repo_path: &Path, progress: Progress) -> Result<String> {
     if let Err(e) = fetch_native(&repo, &remote, progress) {
         if should_fallback(&e) {
             progress("Native fetch failed, pulling with git CLI…".into());
-            return git_cli(repo_path, &["pull", "--no-rebase", "--no-edit"])
-                .map(|_| format!("Pulled {branch_name} (git CLI)"));
+            let url = remote_url(&repo, &remote, false);
+            return git_cli_net(
+                repo_path,
+                url.as_deref(),
+                &["pull", "--no-rebase", "--no-edit"],
+            )
+            .map(|_| format!("Pulled {branch_name} (git CLI)"));
         }
         return Err(err(e));
     }
@@ -1030,7 +1116,7 @@ pub fn push(repo_path: &Path, progress: Progress) -> Result<String> {
     progress(format!("Pushing {branch_name} to {remote_name}…"));
     let native = (|| -> std::result::Result<(), git2::Error> {
         let mut remote = repo.find_remote(&remote_name)?;
-        let mut cbs = callbacks(repo.config().ok(), progress);
+        let mut cbs = callbacks(repo.workdir().or(Some(repo.path())), progress);
         // Server-side rejections (non-fast-forward, protected branch) arrive here.
         let rejected = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let rej = rejected.clone();
@@ -1062,7 +1148,8 @@ pub fn push(repo_path: &Path, progress: Progress) -> Result<String> {
             }
             args.push(&remote_name);
             args.push(&spec);
-            git_cli(repo_path, &args)?;
+            let url = remote_url(&repo, &remote_name, true);
+            git_cli_net(repo_path, url.as_deref(), &args)?;
             return Ok(format!("Pushed {branch_name} (git CLI)"));
         }
         Err(e) => return Err(e.message().to_string()),
@@ -1333,9 +1420,10 @@ pub fn clone(url: &str, dest: &Path, progress: Progress) -> Result<PathBuf> {
     }
     progress(format!("Cloning {url}…"));
 
-    // No repository yet, so credentials come from the global git config.
+    // No repository yet: ask helpers from the destination's parent folder.
+    let parent = dest.parent().filter(|p| p.is_dir());
     let mut fo = FetchOptions::new();
-    fo.remote_callbacks(callbacks(git2::Config::open_default().ok(), progress));
+    fo.remote_callbacks(callbacks(parent, progress));
     let native = git2::build::RepoBuilder::new()
         .fetch_options(fo)
         .clone(url, dest);
@@ -1351,7 +1439,7 @@ pub fn clone(url: &str, dest: &Path, progress: Progress) -> Result<PathBuf> {
             let _ = std::fs::remove_dir_all(dest);
             let parent = dest.parent().unwrap_or(Path::new("."));
             let dest_s = dest.to_string_lossy().to_string();
-            git_cli(parent, &["clone", url, &dest_s])?;
+            git_cli_net(parent, Some(url), &["clone", url, &dest_s])?;
             Ok(dest.to_path_buf())
         }
         Err(e) => {
@@ -1392,6 +1480,31 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, body).unwrap();
+    }
+
+    /// Stored logins come back from `git credential fill`; with nothing
+    /// stored it answers `None` instead of prompting or hanging.
+    #[test]
+    fn credential_fill_reads_helpers_without_prompting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = new_repo(tmp.path());
+        assert_eq!(
+            credential_fill(Some(&root), "https://nobody.invalid/x.git", None),
+            None
+        );
+        Repository::open(&root)
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_str(
+                "credential.helper",
+                "!f() { test \"$1\" = get && echo username=alice && echo password=placeholder; }; f",
+            )
+            .unwrap();
+        assert_eq!(
+            credential_fill(Some(&root), "https://git.example.com/x.git", None),
+            Some(("alice".into(), "placeholder".into()))
+        );
     }
 
     /// Everyday commit/branch/history/undo on a repo whose refs live in
@@ -1437,7 +1550,7 @@ mod tests {
         let made = Command::new("git")
             .args(["init", "-q", "--ref-format=reftable"])
             .arg(tmp.path())
-            .stderr(std::process::Stdio::null())
+            .stderr(Stdio::null())
             .status();
         if !made.is_ok_and(|s| s.success()) {
             eprintln!("skipping: git has no reftable support");

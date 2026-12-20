@@ -9,6 +9,7 @@ use gitrust_core::git_ops::CommitInfo;
 use gitrust_core::git_ops::{FileDiff, LineKind};
 use gitrust_core::github::TokenSource;
 use gitrust_core::ide;
+use gitrust_core::partial::{Check, Selection};
 use gitrust_core::state::{NoRepoAction, default_path};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -242,6 +243,15 @@ fn list(
     out
 }
 
+/// Line picking for the work-tree diff.
+#[derive(Clone, Copy)]
+struct Pick<'a> {
+    sel: &'a Selection,
+    /// Highlighted row while the diff has keyboard focus.
+    cursor: Option<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn diff_view(
     f: &mut Frame,
     cx: &mut Cx,
@@ -250,12 +260,22 @@ fn diff_view(
     scroll: &mut usize,
     id: ScrollId,
     empty: &str,
+    pick: Option<Pick>,
 ) -> usize {
     let title = match diff {
         Some(Ok(d)) => format!(" {} ", clean(&d.path)),
         _ => " Diff ".into(),
     };
-    let block = pane(Line::styled(title, theme::accent()), false);
+    let focused = pick.is_some_and(|p| p.cursor.is_some());
+    let mut block = pane(Line::styled(title, theme::accent()), focused);
+    if pick.is_some() {
+        let hint = if focused {
+            " space line · a hunk · [ ] jump · esc back "
+        } else {
+            " → pick lines "
+        };
+        block = block.title_bottom(Line::styled(hint, theme::dim()).right_aligned());
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     cx.scroll(inner, id);
@@ -280,12 +300,55 @@ fn diff_view(
     let h = inner.height as usize;
     *scroll = (*scroll).min(d.lines.len().saturating_sub(1));
     let mut lines = Vec::with_capacity(h);
-    for l in d.lines.iter().skip(*scroll).take(h) {
+    // Checkbox column when lines can be picked.
+    let cb_w: u16 = if pick.is_some() { 4 } else { 0 };
+    for (row_i, l) in d.lines.iter().skip(*scroll).take(h).enumerate() {
+        let idx = *scroll + row_i;
+        let check = pick.and_then(|p| match l.kind {
+            LineKind::Hunk => Some(p.sel.hunk_state(d, idx)),
+            _ => l.line_ref().map(|r| {
+                if p.sel.line_included(&d.path, r) {
+                    Check::All
+                } else {
+                    Check::None
+                }
+            }),
+        });
+        let is_cursor = pick.is_some_and(|p| p.cursor == Some(idx));
+        if pick.is_some() {
+            let r = Rect {
+                y: inner.y + row_i as u16,
+                height: 1,
+                ..inner
+            };
+            match check {
+                Some(_) => {
+                    let a = if l.kind == LineKind::Hunk {
+                        Action::ToggleHunk(idx)
+                    } else {
+                        Action::ToggleLine(idx)
+                    };
+                    cx.hit(Rect { width: cb_w, ..r }, a);
+                    cx.hit(
+                        Rect {
+                            x: r.x + cb_w,
+                            width: r.width.saturating_sub(cb_w),
+                            ..r
+                        },
+                        Action::DiffCursor(idx),
+                    );
+                }
+                None => cx.hit(r, Action::DiffCursor(idx)),
+            }
+        }
+        let left_out = check == Some(Check::None) && l.kind != LineKind::Hunk;
         let num = |n: Option<u32>| {
             n.map(|n| format!("{n:>5}"))
                 .unwrap_or_else(|| "     ".into())
         };
         let (sign, style) = match l.kind {
+            LineKind::Added if left_out => ("+", theme::dim()),
+            LineKind::Removed if left_out => ("-", theme::dim()),
             LineKind::Added => ("+", Style::default().fg(theme::ADDED).bg(theme::ADDED_BG)),
             LineKind::Removed => (
                 "-",
@@ -302,16 +365,34 @@ fn diff_view(
         };
         let mut text = format!("{sign} {}", clean(&l.text));
         // Pad so the background colour spans the whole row.
-        let width = inner.width.saturating_sub(12) as usize;
+        let width = inner.width.saturating_sub(12 + cb_w) as usize;
         let n = text.chars().count();
         if n < width {
             text.push_str(&" ".repeat(width - n));
         }
-        lines.push(Line::from(vec![
-            Span::styled(gutter, theme::dim()),
-            Span::raw(" "),
-            Span::styled(text, style),
-        ]));
+        let mut spans = Vec::with_capacity(4);
+        if pick.is_some() {
+            let cb = check
+                .map(|c| format!("{} ", c.boxed()))
+                .unwrap_or_else(|| "    ".into());
+            let st = match check {
+                Some(Check::None) | None => theme::dim(),
+                _ => theme::accent(),
+            };
+            spans.push(Span::styled(cb, st));
+        }
+        let gutter_style = if is_cursor {
+            Style::default()
+                .fg(theme::BG)
+                .bg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme::dim()
+        };
+        spans.push(Span::styled(gutter, gutter_style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(text, style));
+        lines.push(Line::from(spans));
     }
     if d.truncated && *scroll + h >= d.lines.len() {
         lines.push(Line::styled("… diff truncated", theme::dim()));
@@ -761,10 +842,8 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .as_ref()
         .map(|s| s.changes.clone())
         .unwrap_or_default();
-    let included = changes
-        .iter()
-        .filter(|c| !app.excluded.contains(&c.path))
-        .count();
+    let included = app.sel.included_count(&changes);
+    let partial = app.sel.partial_count();
     let block = pane(
         Line::styled(" Changes ", theme::accent()),
         app.focus == Focus::None,
@@ -794,17 +873,19 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         items.insert(1, (stash_label.as_str(), Action::OpenStashes, Btn::Normal));
     }
     cx.buttons(f, actions, &items, false);
-    let all = if included == changes.len() && !changes.is_empty() {
-        "[x]"
-    } else if included == 0 {
-        "[ ]"
+    let all = app.sel.all_state(&changes).boxed();
+    let partly = if partial > 0 {
+        format!(" ({partial} partly)")
     } else {
-        "[-]"
+        String::new()
     };
     let head_line = Line::from(vec![
         Span::styled(format!("{all} "), theme::accent()),
         Span::styled(
-            format!("{included} of {} files will be committed", changes.len()),
+            format!(
+                "{included} of {} files will be committed{partly}",
+                changes.len()
+            ),
             theme::dim(),
         ),
     ]);
@@ -823,10 +904,11 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         let rows: Vec<Line> = changes
             .iter()
             .map(|c| {
-                let checked = !app.excluded.contains(&c.path);
+                let check = app.sel.file(&c.path);
+                let checked = check != Check::None;
                 Line::from(vec![
                     Span::styled(
-                        if checked { "[x] " } else { "[ ] " },
+                        format!("{} ", check.boxed()),
                         if checked {
                             theme::accent()
                         } else {
@@ -968,6 +1050,10 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         );
     }
 
+    let pick = app.can_pick_lines().then_some(Pick {
+        sel: &app.sel,
+        cursor: app.diff_focus.then_some(app.diff_cursor),
+    });
     let h = diff_view(
         f,
         cx,
@@ -976,6 +1062,7 @@ fn draw_changes(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         &mut app.diff_scroll,
         ScrollId::Diff,
         "Select a file to see its diff",
+        pick,
     );
     app.diff_height = h;
 }
@@ -1374,6 +1461,7 @@ fn draw_compare(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 &mut app.cmp_diff_scroll,
                 ScrollId::CompareDiff,
                 "Select a file",
+                None,
             );
             app.diff_height = h;
         }
@@ -1622,6 +1710,7 @@ fn draw_history(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         &mut app.hist_diff_scroll,
         ScrollId::HistoryDiff,
         "Select a file to see what this commit changed",
+        None,
     );
     app.diff_height = h;
 }
@@ -2249,6 +2338,11 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 k("↑ ↓ j k", "move selection"),
                 k("PgUp PgDn J K", "scroll the diff"),
                 k("space / a", "include file in commit / toggle all"),
+                k("→ l", "Changes: pick lines in the diff (← h Esc to leave)"),
+                k(
+                    "space a [ ]",
+                    "in the diff: include line / hunk, jump between hunks",
+                ),
                 k("c  d", "write commit summary / description (Enter commits)"),
                 k(
                     "A  u",

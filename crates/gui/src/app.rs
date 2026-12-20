@@ -13,6 +13,7 @@ use gitrust_core::branch_ops::DeleteOutcome;
 use gitrust_core::git_ops::{
     self, ChangeKind, CommitInfo, FileChange, FileDiff, LineKind, Snapshot,
 };
+use gitrust_core::partial::{Check, Reload, Selection};
 use gitrust_core::worker::{Event, Job, Op, Worker};
 
 const STORAGE_KEY: &str = "gitrust-state";
@@ -110,8 +111,8 @@ pub struct GitrustApp {
     last_refresh: Instant,
     was_focused: bool,
 
-    /// Files the user unchecked. Everything else is included in the commit.
-    excluded: HashSet<String>,
+    /// Files and lines picked for the next commit.
+    sel: Selection,
     selected_file: Option<String>,
     diff: Option<FileDiff>,
     diff_gen: u64,
@@ -156,7 +157,7 @@ impl GitrustApp {
             snap_error: None,
             last_refresh: Instant::now(),
             was_focused: true,
-            excluded: HashSet::new(),
+            sel: Selection::default(),
             selected_file: None,
             diff: None,
             diff_gen: 0,
@@ -309,7 +310,7 @@ impl GitrustApp {
         self.snap_error = None;
         self.selected_file = None;
         self.diff = None;
-        self.excluded.clear();
+        self.sel.clear();
         self.summary.clear();
         self.description.clear();
         self.popup = Popup::None;
@@ -347,7 +348,7 @@ impl GitrustApp {
                         Ok(snap) => {
                             let paths: HashSet<&str> =
                                 snap.changes.iter().map(|c| c.path.as_str()).collect();
-                            self.excluded.retain(|p| paths.contains(p.as_str()));
+                            self.sel.retain(&snap.changes);
                             match &self.selected_file {
                                 Some(sel) if !paths.contains(sel.as_str()) => {
                                     self.selected_file = None;
@@ -375,6 +376,12 @@ impl GitrustApp {
                     self.diff_loading = false;
                     match result {
                         Ok(d) => {
+                            if self.sel.diff_loaded(&d) == Reload::Reset {
+                                self.notify(
+                                    format!("{} changed on disk, so its line picks were cleared and it was unchecked", d.path),
+                                    true,
+                                );
+                            }
                             self.diff = Some(d);
                         }
                         Err(e) => {
@@ -392,6 +399,7 @@ impl GitrustApp {
                     match result {
                         Ok(msg) => {
                             if op == Op::Commit {
+                                self.sel.clear_partials();
                                 self.summary.clear();
                                 self.description.clear();
                                 self.amend = false;
@@ -922,7 +930,8 @@ impl GitrustApp {
         let Some(snap) = &self.snapshot else { return };
         let branch = snap.head_branch.clone().unwrap_or_else(|| "HEAD".into());
         let total = snap.changes.len();
-        let included = total - self.excluded.len();
+        let included = self.sel.included_count(&snap.changes);
+        let all_state = self.sel.all_state(&snap.changes);
         let state_note = snap.state_note.clone();
 
         // Commit box pinned to the bottom of the sidebar.
@@ -1037,15 +1046,9 @@ impl GitrustApp {
                     .clicked()
                     || shortcut
                 {
-                    let include: Vec<String> = self
-                        .snapshot
-                        .as_ref()
-                        .map(|s| s.changes.as_slice())
-                        .unwrap_or_default()
-                        .iter()
-                        .filter(|c| !self.excluded.contains(&c.path))
-                        .map(|c| c.path.clone())
-                        .collect();
+                    let (include, partial) = self.sel.commit_payload(
+                        self.snapshot.as_ref().map(|s| s.changes.as_slice()).unwrap_or_default(),
+                    );
                     let mut message = self.summary.trim().to_string();
                     if !self.description.trim().is_empty() {
                         message.push_str("\n\n");
@@ -1054,7 +1057,7 @@ impl GitrustApp {
                     if let Some(repo) = self.current_repo().map(Path::to_path_buf) {
                         self.start_op(
                             Op::Commit,
-                            Job::Commit { repo, include, message, amend: self.amend },
+                            Job::Commit { repo, include, partial, message, amend: self.amend },
                         );
                     }
                 }
@@ -1065,13 +1068,12 @@ impl GitrustApp {
         let mut stash_clicked = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let mut all = included == total && total > 0;
-            if ui.checkbox(&mut all, "").changed() {
-                if all {
-                    self.excluded.clear();
-                } else {
-                    self.excluded = snap.changes.iter().map(|c| c.path.clone()).collect();
-                }
+            let mut all = all_state == Check::All;
+            if ui
+                .add(egui::Checkbox::new(&mut all, "").indeterminate(all_state == Check::Partial))
+                .changed()
+            {
+                self.sel.toggle_all(&snap.changes);
             }
             ui.label(
                 RichText::new(format!(
@@ -1139,16 +1141,7 @@ impl GitrustApp {
                         egui::pos2(rect.left() + 16.0, rect.center().y),
                         vec2(14.0, 14.0),
                     );
-                    let included = !self.excluded.contains(&change.path);
-                    painter.rect_stroke(
-                        cb_rect,
-                        3.0,
-                        Stroke::new(1.0, theme::TEXT_DIM),
-                        egui::StrokeKind::Inside,
-                    );
-                    if included {
-                        painter.rect_filled(cb_rect.shrink(3.0), 1.5, theme::ACCENT);
-                    }
+                    paint_check(&painter, cb_rect, self.sel.file(&change.path));
                     // Path: dir dim, filename bright.
                     let (dir, file) = match change.path.rfind('/') {
                         Some(i) => (&change.path[..=i], &change.path[i + 1..]),
@@ -1210,10 +1203,8 @@ impl GitrustApp {
                 }
             });
 
-        if let Some(p) = toggled
-            && !self.excluded.remove(&p)
-        {
-            self.excluded.insert(p);
+        if let Some(p) = toggled {
+            self.sel.toggle_file(&p);
         }
         if let Some(p) = clicked
             && self.selected_file.as_deref() != Some(p.as_str())
@@ -1230,13 +1221,29 @@ impl GitrustApp {
     }
 
     fn diff_view(&mut self, ui: &mut Ui) {
-        draw_diff(
+        // Conflicted files are resolved in the editor, not line by line.
+        let pickable = self.diff.as_ref().is_some_and(|d| {
+            d.lines_selectable()
+                && self.snapshot.as_ref().is_some_and(|s| {
+                    s.changes
+                        .iter()
+                        .any(|c| c.path == d.path && c.kind != ChangeKind::Conflicted)
+                })
+        });
+        let pick = draw_diff(
             ui,
             "work_diff",
             self.diff.as_ref(),
             self.diff_loading,
             "Select a file to see its changes",
+            pickable.then_some(&self.sel),
         );
+        if let (Some(p), Some(d)) = (pick, self.diff.as_ref()) {
+            match p {
+                Pick::Line(i) => self.sel.toggle_line(d, i),
+                Pick::Hunk(i) => self.sel.toggle_hunk(d, i),
+            };
+        }
     }
 
     fn welcome(&mut self, ui: &mut Ui) {
@@ -1745,6 +1752,7 @@ impl GitrustApp {
                     self.hist.diff.as_ref(),
                     self.hist.diff_loading,
                     "Select a file",
+                    None,
                 );
             });
     }
@@ -2008,19 +2016,63 @@ fn pointer_below_toolbar(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| p.y > 56.0))
 }
 
-fn draw_diff(ui: &mut Ui, id: &str, diff: Option<&FileDiff>, loading: bool, empty: &str) {
+/// A click in the diff gutter that changes what gets committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Line(usize),
+    Hunk(usize),
+}
+
+/// Tri-state checkbox: filled = all, bar = some, empty = none.
+fn paint_check(painter: &egui::Painter, rect: egui::Rect, state: Check) {
+    painter.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0, theme::TEXT_DIM),
+        egui::StrokeKind::Inside,
+    );
+    match state {
+        Check::All => {
+            painter.rect_filled(rect.shrink(3.0), 1.5, theme::ACCENT);
+        }
+        Check::Partial => {
+            let bar = egui::Rect::from_center_size(rect.center(), vec2(rect.width() - 6.0, 2.5));
+            painter.rect_filled(bar, 1.0, theme::ACCENT);
+        }
+        Check::None => {}
+    }
+}
+
+/// Draws a diff. With `pick`, changed lines and hunk headers get
+/// checkboxes and a click on them returns what to toggle. Clicking only
+/// flips UI state; nothing is re-diffed until commit.
+fn draw_diff(
+    ui: &mut Ui,
+    id: &str,
+    diff: Option<&FileDiff>,
+    loading: bool,
+    empty: &str,
+    pick: Option<&Selection>,
+) -> Option<Pick> {
     let Some(diff) = diff else {
         ui.centered_and_justified(|ui| {
             let msg = if loading { "Loading diff…" } else { empty };
             ui.label(RichText::new(msg).color(theme::TEXT_DIM));
         });
-        return;
+        return None;
     };
 
     ui.horizontal(|ui| {
         ui.label(RichText::new(&diff.path).monospace().strong());
         if loading {
             ui.spinner();
+        }
+        if pick.is_some() {
+            ui.label(
+                RichText::new("Click a line or hunk header to include or leave it out")
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
         }
     });
     ui.separator();
@@ -2029,7 +2081,7 @@ fn draw_diff(ui: &mut Ui, id: &str, diff: Option<&FileDiff>, loading: bool, empt
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new("Binary file changed").color(theme::TEXT_DIM));
         });
-        return;
+        return None;
     }
     if diff.truncated {
         ui.colored_label(
@@ -2044,7 +2096,10 @@ fn draw_diff(ui: &mut Ui, id: &str, diff: Option<&FileDiff>, loading: bool, empt
     let font = FontId::monospace(13.0);
     let char_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
     let row_h = 18.0;
-    let gutter = 92.0;
+    // Checkbox column when lines can be picked.
+    let cb_w = if pick.is_some() { 22.0 } else { 0.0 };
+    let gutter = 92.0 + cb_w;
+    let mut picked = None;
     let content_w = (gutter + diff.max_line_len as f32 * char_w + 24.0).max(ui.available_width());
 
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -2052,10 +2107,60 @@ fn draw_diff(ui: &mut Ui, id: &str, diff: Option<&FileDiff>, loading: bool, empt
         .id_salt(id)
         .auto_shrink([false, false])
         .show_rows(ui, row_h, diff.lines.len(), |ui, range| {
-            for line in &diff.lines[range] {
-                let (rect, _) = ui.allocate_exact_size(vec2(content_w, row_h), Sense::hover());
+            for (idx, line) in diff.lines[range.clone()].iter().enumerate() {
+                let idx = idx + range.start;
+                let check = pick.and_then(|sel| match line.kind {
+                    LineKind::Hunk => Some(sel.hunk_state(diff, idx)),
+                    _ => line.line_ref().map(|r| {
+                        if sel.line_included(&diff.path, r) {
+                            Check::All
+                        } else {
+                            Check::None
+                        }
+                    }),
+                });
+                let sense = if check.is_some() {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let (full, resp) = ui.allocate_exact_size(vec2(content_w, row_h), sense);
                 let painter = ui.painter();
+                if let Some(state) = check {
+                    let cb = egui::Rect::from_center_size(
+                        egui::pos2(full.left() + 11.0, full.center().y),
+                        vec2(12.0, 12.0),
+                    );
+                    if resp.hovered() {
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(full.min, vec2(cb_w, row_h)),
+                            0.0,
+                            theme::SURFACE_HI,
+                        );
+                    }
+                    paint_check(painter, cb, state);
+                    if resp.clicked() {
+                        picked = Some(if line.kind == LineKind::Hunk {
+                            Pick::Hunk(idx)
+                        } else {
+                            Pick::Line(idx)
+                        });
+                    }
+                }
+                let rect =
+                    egui::Rect::from_min_max(egui::pos2(full.left() + cb_w, full.top()), full.max);
+                // Left-out lines are drawn dimmed.
+                let dim = check == Some(Check::None) && line.kind != LineKind::Hunk;
                 let (bg, fg, sign) = match line.kind {
+                    _ if dim => (
+                        Color32::TRANSPARENT,
+                        theme::TEXT_DIM,
+                        if line.kind == LineKind::Added {
+                            "+"
+                        } else {
+                            "-"
+                        },
+                    ),
                     LineKind::Added => (theme::ADDED_BG, theme::ADDED, "+"),
                     LineKind::Removed => (theme::REMOVED_BG, theme::REMOVED, "-"),
                     LineKind::Hunk => (theme::HUNK_BG, theme::RENAMED, ""),
@@ -2095,7 +2200,7 @@ fn draw_diff(ui: &mut Ui, id: &str, diff: Option<&FileDiff>, loading: bool, empt
                     fg,
                 );
                 painter.text(
-                    egui::pos2(rect.left() + gutter, y),
+                    egui::pos2(rect.left() + gutter - cb_w, y),
                     Align2::LEFT_CENTER,
                     &line.text,
                     font.clone(),
@@ -2103,6 +2208,7 @@ fn draw_diff(ui: &mut Ui, id: &str, diff: Option<&FileDiff>, loading: bool, empt
                 );
             }
         });
+    picked
 }
 
 #[cfg(test)]

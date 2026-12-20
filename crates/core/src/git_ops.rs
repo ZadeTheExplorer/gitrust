@@ -1466,12 +1466,12 @@ mod tests {
             .unwrap()
             .set_str(
                 "credential.helper",
-                "!f() { test \"$1\" = get && echo username=alice && echo password=s3cret; }; f",
+                "!f() { test \"$1\" = get && echo username=alice && echo password=placeholder; }; f",
             )
             .unwrap();
         assert_eq!(
             credential_fill(Some(&root), "https://git.example.com/x.git", None),
-            Some(("alice".into(), "s3cret".into()))
+            Some(("alice".into(), "placeholder".into()))
         );
     }
 

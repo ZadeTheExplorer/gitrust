@@ -877,7 +877,7 @@ mod tests {
         let gitconfig = tmp.path().join("gitconfig");
         std::fs::write(
             &gitconfig,
-            "[credential]\n\thelper = \"!f() { test \\\"$1\\\" = get && echo username=gcm && echo password=prompted; }; f\"\n",
+            "[credential]\n\thelper = \"!f() { test \\\"$1\\\" = get && echo username=helper-user && echo password=from-user-helper; }; f\"\n",
         )
         .unwrap();
         let fill = |url: &str, env: &[(String, String)]| {
@@ -897,12 +897,12 @@ mod tests {
             writeln!(child.stdin.take().unwrap(), "url={url}\n").unwrap();
             String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
         };
-        let env = credential_env("https://gitlab.acme.dev", "oauth2", "glpat-123", None);
+        let env = credential_env("https://gitlab.acme.dev", "oauth2", "test-token-not-real", None);
         let out = fill("https://gitlab.acme.dev/team/app.git", &env);
         assert!(out.contains("username=oauth2"), "{out}");
-        assert!(out.contains("password=glpat-123"), "{out}");
+        assert!(out.contains("password=test-token-not-real"), "{out}");
         let out = fill("https://github.com/o/r.git", &env);
-        assert!(out.contains("password=prompted"), "{out}");
+        assert!(out.contains("password=from-user-helper"), "{out}");
         // Config the user already passes through GIT_CONFIG_COUNT is kept.
         let env = credential_env("https://gitlab.acme.dev", "oauth2", "t", Some("3".into()));
         assert_eq!(env[0], ("GIT_CONFIG_COUNT".into(), "5".into()));

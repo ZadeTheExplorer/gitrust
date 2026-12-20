@@ -79,7 +79,50 @@ pub enum ScrollId {
     Diff,
     CompareDiff,
     HistoryDiff,
+    /// The key list in the help modal.
+    Help,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Vertical,
+    Horizontal,
+}
+
+/// A scrollbar drawn last frame: click or drag along `track` to scroll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar {
+    pub track: Rect,
+    pub id: ScrollId,
+    pub axis: Axis,
+    /// Scroll offset at the far end of the track.
+    pub max: usize,
+}
+
+/// The border between the file pane and the diff pane, drawn last frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Divider {
+    /// Cells that grab the divider (the two touching borders).
+    pub grip: Rect,
+    /// The area being split.
+    pub area: Rect,
+    /// Width the left pane had.
+    pub left: u16,
+}
+
+/// What a held left button is dragging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drag {
+    Bar(Bar),
+    Split(Divider),
+}
+
+/// Narrowest the file pane and the diff pane may be made.
+pub const MIN_LEFT: u16 = 20;
+pub const MIN_RIGHT: u16 = 30;
+/// Columns one key press or wheel notch moves a split or a diff sideways.
+const SPLIT_STEP: i32 = 4;
+const HSCROLL_STEP: isize = 8;
 
 /// Which History column the arrow keys move in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +180,8 @@ pub enum Action {
     Push,
     OpenIdeRepo,
     OpenIdeSelected,
+    /// Open the repository's page on GitHub / GitLab in the browser.
+    OpenWeb,
     Select(ListId, usize),
     Activate(ListId, usize),
     /// Checkbox of a Changes row (a row of the filtered list).
@@ -389,6 +434,7 @@ pub struct App {
     diff_gen: u64,
     diff_for: Option<String>,
     pub diff_scroll: usize,
+    pub diff_hscroll: usize,
     pub commit_msg: TextInput,
     pub commit_desc: TextInput,
     pub amend: bool,
@@ -408,6 +454,7 @@ pub struct App {
     cmp_diff_gen: u64,
     cmp_diff_for: Option<String>,
     pub cmp_diff_scroll: usize,
+    pub cmp_diff_hscroll: usize,
 
     // History
     pub history: Option<Result<Vec<CommitInfo>, String>>,
@@ -422,6 +469,10 @@ pub struct App {
     hist_diff_gen: u64,
     hist_diff_for: Option<String>,
     pub hist_diff_scroll: usize,
+    pub hist_diff_hscroll: usize,
+
+    /// First row shown in the help modal (it can be taller than the screen).
+    pub help_scroll: usize,
 
     pub busy: Option<Op>,
     pub progress: Option<String>,
@@ -432,6 +483,9 @@ pub struct App {
     // Mouse
     pub hits: Vec<(Rect, Action)>,
     pub scrolls: Vec<(Rect, ScrollId)>,
+    pub bars: Vec<Bar>,
+    pub divider: Option<Divider>,
+    pub drag: Option<Drag>,
     pub hover: Option<Position>,
     last_click: Option<(Action, Instant)>,
     /// Rows the diff view showed last frame (for page up/down).
@@ -439,6 +493,8 @@ pub struct App {
 
     /// A terminal editor (vim, helix…) to run with the TUI suspended.
     pub pending_launch: Option<ide::Launch>,
+    /// Opens a URL in the browser; tests swap in a recorder.
+    pub open_url: fn(&str) -> Result<String, String>,
 
     pub rewrite: RewriteUi,
     rewrite_gen: u64,
@@ -499,6 +555,7 @@ impl App {
             diff_gen: 0,
             diff_for: None,
             diff_scroll: 0,
+            diff_hscroll: 0,
             commit_msg: TextInput::default(),
             commit_desc: TextInput::default(),
             amend: false,
@@ -516,6 +573,7 @@ impl App {
             cmp_diff_gen: 0,
             cmp_diff_for: None,
             cmp_diff_scroll: 0,
+            cmp_diff_hscroll: 0,
             history: None,
             log_gen: 0,
             history_sel: Sel::default(),
@@ -528,16 +586,22 @@ impl App {
             hist_diff_gen: 0,
             hist_diff_for: None,
             hist_diff_scroll: 0,
+            hist_diff_hscroll: 0,
+            help_scroll: 0,
             busy: None,
             progress: None,
             status: None,
             open_after_add: false,
             hits: Vec::new(),
             scrolls: Vec::new(),
+            bars: Vec::new(),
+            divider: None,
+            drag: None,
             hover: None,
             last_click: None,
             diff_height: 20,
             pending_launch: None,
+            open_url: gitrust_core::web::open_in_browser,
             rewrite: RewriteUi::default(),
             rewrite_gen: 0,
             bg_tx,
@@ -718,6 +782,7 @@ impl App {
         }
         if self.diff_for.as_deref() != Some(file.as_str()) {
             self.diff_scroll = 0;
+            self.diff_hscroll = 0;
             self.diff_cursor = 0;
         }
         self.diff_for = Some(file.clone());
@@ -770,6 +835,7 @@ impl App {
             return;
         }
         self.cmp_diff_scroll = 0;
+        self.cmp_diff_hscroll = 0;
         self.cmp_diff_for = Some(key);
         self.cmp_diff_gen += 1;
         self.worker.run(Job::CompareDiff {
@@ -856,6 +922,7 @@ impl App {
         }
         if self.hist_diff_for.as_deref() != Some(key.as_str()) {
             self.hist_diff_scroll = 0;
+            self.hist_diff_hscroll = 0;
         }
         self.hist_diff_for = Some(key);
         self.hist_diff_gen += 1;
@@ -1324,6 +1391,12 @@ impl App {
             Some(e) => format!("{e}\n\n"),
             None => String::new(),
         };
+        if let Some(old) =
+            accounts::signed_in(p).filter(|a| a.host != flow.host || p == Provider::GitHub)
+        {
+            hint.push_str(&accounts::replace_note(&old));
+            hint.push_str("\n\n");
+        }
         hint.push_str(&format!(
             "Create a personal access token at {} (scopes: {}). \
              gitrust checks it, then keeps it in your OS keychain only.",
@@ -1647,6 +1720,28 @@ impl App {
         }
     }
 
+    fn open_web(&mut self) {
+        if self.screen != Screen::Repo {
+            return;
+        }
+        match self
+            .snapshot
+            .as_ref()
+            .map(|s| (s.has_remote, s.web_url.clone()))
+        {
+            Some((_, Some(url))) => match (self.open_url)(&url) {
+                Ok(m) => self.notify(m, false),
+                Err(e) => self.notify(e, true),
+            },
+            Some((false, None)) => self.notify("This repository has no remote", true),
+            Some((true, None)) => self.notify(
+                "The remote is not on a web host (local path or unknown URL)",
+                true,
+            ),
+            None => {}
+        }
+    }
+
     fn open_ide_selected(&mut self) {
         if self.screen == Screen::Repos {
             if let Some(r) = self.selected_repo() {
@@ -1704,7 +1799,10 @@ impl App {
     pub fn do_action(&mut self, action: Action) {
         match action {
             Action::Quit => self.quit = true,
-            Action::Help => self.modal = Some(Modal::Help),
+            Action::Help => {
+                self.help_scroll = 0;
+                self.modal = Some(Modal::Help);
+            }
             Action::GoRepos => {
                 self.screen = Screen::Repos;
                 self.focus = Focus::None;
@@ -1744,6 +1842,7 @@ impl App {
                 }
             }
             Action::OpenIdeSelected => self.open_ide_selected(),
+            Action::OpenWeb => self.open_web(),
             Action::Select(list, i) => self.select(list, i),
             Action::Activate(list, i) => {
                 self.select(list, i);
@@ -2187,12 +2286,16 @@ impl App {
                     detecting: false,
                     from_settings,
                 });
-                self.open_input(
-                    InputKind::GitlabHost,
-                    "Sign in to GitLab",
+                let mut hint = String::from(
                     "Your GitLab server's address, e.g. gitlab.example.com (gitlab.com works too). HTTPS only.",
-                    String::new(),
                 );
+                let current = accounts::signed_in(Provider::GitLab);
+                if let Some(old) = &current {
+                    hint.push_str("\n\n");
+                    hint.push_str(&accounts::replace_note(old));
+                }
+                let prefill = current.map(|a| a.host).unwrap_or_default();
+                self.open_input(InputKind::GitlabHost, "Sign in to GitLab", &hint, prefill);
             }
             Action::SignOut(i) => {
                 if let Some(Modal::Settings {
@@ -2598,6 +2701,7 @@ impl App {
             KeyCode::Char(',') => return self.do_action(Action::Settings),
             KeyCode::Char('e') => return self.do_action(Action::OpenIdeSelected),
             KeyCode::Char('E') => return self.do_action(Action::OpenIdeRepo),
+            KeyCode::Char('w') => return self.do_action(Action::OpenWeb),
             _ => {}
         }
         match self.screen {
@@ -2627,6 +2731,23 @@ impl App {
 
     fn on_repo_key(&mut self, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Layout keys work in every tab, also while picking lines.
+        match key.code {
+            KeyCode::Left | KeyCode::Right if ctrl => {
+                let d = if key.code == KeyCode::Left { -1 } else { 1 };
+                return self.resize_split(d * SPLIT_STEP);
+            }
+            KeyCode::Char('-') => return self.resize_split(-SPLIT_STEP),
+            KeyCode::Char('+' | '=') => return self.resize_split(SPLIT_STEP),
+            KeyCode::Left | KeyCode::Right if shift => {
+                let d = if key.code == KeyCode::Left { -1 } else { 1 };
+                return self.hscroll_current(d * HSCROLL_STEP);
+            }
+            KeyCode::Char('<') => return self.hscroll_current(-HSCROLL_STEP),
+            KeyCode::Char('>') => return self.hscroll_current(HSCROLL_STEP),
+            _ => {}
+        }
         if self.tab == Tab::Changes && self.diff_focus && self.on_diff_key(key) {
             return;
         }
@@ -2878,7 +2999,14 @@ impl App {
 
     fn on_modal_key(&mut self, key: KeyEvent) {
         if matches!(self.modal, Some(Modal::Help)) {
-            self.modal = None;
+            // Arrows and paging scroll the list; any other key closes it.
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.scroll(ScrollId::Help, -1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll(ScrollId::Help, 1),
+                KeyCode::PageUp => self.scroll(ScrollId::Help, -10),
+                KeyCode::PageDown | KeyCode::Char(' ') => self.scroll(ScrollId::Help, 10),
+                _ => self.modal = None,
+            }
             return;
         }
         let len = self.modal_list_len();
@@ -2999,9 +3127,34 @@ impl App {
     pub fn on_mouse(&mut self, ev: MouseEvent) {
         let pos = Position::new(ev.column, ev.row);
         match ev.kind {
+            MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => {
+                self.hover = Some(pos);
+                match self.drag {
+                    Some(Drag::Bar(bar)) => self.drag_bar(bar, pos),
+                    Some(Drag::Split(div)) => self.drag_split(div, pos),
+                    None => {}
+                }
+            }
+            MouseEventKind::Up(_) => {
+                if matches!(self.drag.take(), Some(Drag::Split(_))) {
+                    self.save_state();
+                }
+            }
             MouseEventKind::Moved | MouseEventKind::Drag(_) => self.hover = Some(pos),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.hover = Some(pos);
+                // Scrollbars and the pane divider sit on borders, above
+                // any click target.
+                if let Some(bar) = self.bars.iter().rev().find(|b| b.track.contains(pos)) {
+                    let bar = *bar;
+                    self.drag = Some(Drag::Bar(bar));
+                    self.drag_bar(bar, pos);
+                    return;
+                }
+                if let Some(div) = self.divider.filter(|d| d.grip.contains(pos)) {
+                    self.drag = Some(Drag::Split(div));
+                    return;
+                }
                 let Some(action) = self.hit_at(pos) else {
                     // Clicking empty space drops text focus.
                     self.focus = Focus::None;
@@ -3028,23 +3181,141 @@ impl App {
                     _ => self.do_action(action),
                 }
             }
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let d = if ev.kind == MouseEventKind::ScrollDown {
-                    WHEEL_STEP
-                } else {
-                    -WHEEL_STEP
-                };
-                if let Some(id) = self
+            MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {
+                let Some(id) = self
                     .scrolls
                     .iter()
                     .rev()
                     .find(|(r, _)| r.contains(pos))
                     .map(|(_, id)| *id)
-                {
-                    self.scroll(id, d);
+                else {
+                    return;
+                };
+                let back = matches!(
+                    ev.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
+                );
+                // Shift+wheel or a sideways wheel/touchpad swipe pans a diff.
+                let sideways = matches!(
+                    ev.kind,
+                    MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                ) || ev.modifiers.contains(KeyModifiers::SHIFT);
+                if sideways {
+                    self.hscroll(id, if back { -HSCROLL_STEP } else { HSCROLL_STEP });
+                } else {
+                    self.scroll(id, if back { -WHEEL_STEP } else { WHEEL_STEP });
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Moves a scroll offset to where `pos` falls along the bar's track.
+    fn drag_bar(&mut self, bar: Bar, pos: Position) {
+        let (p, start, len) = match bar.axis {
+            Axis::Vertical => (pos.y, bar.track.y, bar.track.height),
+            Axis::Horizontal => (pos.x, bar.track.x, bar.track.width),
+        };
+        let span = len.saturating_sub(1).max(1) as usize;
+        let rel = (p.saturating_sub(start) as usize).min(span);
+        let value = (rel * bar.max + span / 2) / span;
+        match bar.axis {
+            Axis::Vertical => self.set_scroll(bar.id, value),
+            Axis::Horizontal => {
+                if let Some(h) = self.hscroll_mut(bar.id) {
+                    *h = value;
+                }
+            }
+        }
+    }
+
+    fn drag_split(&mut self, div: Divider, pos: Position) {
+        // The grip is the left pane's right border, so the pointer sits on
+        // the last column of the left pane.
+        let want = pos.x.saturating_sub(div.area.x) + 1;
+        self.set_split(div.area.width, want);
+    }
+
+    /// Clamps and stores the file pane width for an area `total` wide.
+    fn set_split(&mut self, total: u16, want: u16) {
+        let max = total.saturating_sub(MIN_RIGHT).max(MIN_LEFT);
+        self.state.tui_split = Some(want.clamp(MIN_LEFT, max));
+    }
+
+    fn resize_split(&mut self, delta: i32) {
+        let Some(div) = self.divider else { return };
+        // Several presses can land before the next frame redraws the
+        // divider, so build on the stored width when there is one.
+        let cur = self.state.tui_split.unwrap_or(div.left);
+        let want = (cur as i32 + delta).max(0) as u16;
+        self.set_split(div.area.width, want);
+        self.save_state();
+    }
+
+    fn hscroll_mut(&mut self, id: ScrollId) -> Option<&mut usize> {
+        match id {
+            ScrollId::Diff => Some(&mut self.diff_hscroll),
+            ScrollId::CompareDiff => Some(&mut self.cmp_diff_hscroll),
+            ScrollId::HistoryDiff => Some(&mut self.hist_diff_hscroll),
+            ScrollId::List(_) | ScrollId::Help => None,
+        }
+    }
+
+    /// Pans a diff sideways. The view clamps the right end each frame,
+    /// since only it knows how wide the code column is.
+    pub fn hscroll(&mut self, id: ScrollId, delta: isize) {
+        let widest = match id {
+            ScrollId::Diff => &self.diff,
+            ScrollId::CompareDiff => &self.cmp_diff,
+            ScrollId::HistoryDiff => &self.hist_diff,
+            ScrollId::List(_) | ScrollId::Help => return,
+        };
+        let widest = match widest {
+            Some(Ok(d)) => d.max_line_len,
+            _ => 0,
+        };
+        if let Some(h) = self.hscroll_mut(id) {
+            *h = (*h as isize + delta).clamp(0, widest as isize) as usize;
+        }
+    }
+
+    /// Pans the diff of the tab on screen.
+    fn hscroll_current(&mut self, delta: isize) {
+        let id = match self.tab {
+            Tab::Changes => ScrollId::Diff,
+            Tab::Compare => ScrollId::CompareDiff,
+            Tab::History => ScrollId::HistoryDiff,
+            Tab::Branches => return,
+        };
+        self.hscroll(id, delta);
+    }
+
+    /// Sets a vertical scroll offset outright (scrollbar drags).
+    fn set_scroll(&mut self, id: ScrollId, value: usize) {
+        let cur = match id {
+            ScrollId::Diff => self.diff_scroll,
+            ScrollId::CompareDiff => self.cmp_diff_scroll,
+            ScrollId::HistoryDiff => self.hist_diff_scroll,
+            ScrollId::List(list) => self.list_sel(list).offset,
+            ScrollId::Help => self.help_scroll,
+        };
+        self.scroll(id, value as isize - cur as isize);
+    }
+
+    fn list_sel(&self, list: ListId) -> &Sel {
+        match list {
+            ListId::Repos => &self.repos_sel,
+            ListId::Files => &self.files_sel,
+            ListId::Branches => &self.branches_sel,
+            ListId::CompareFiles => &self.cmp_files_sel,
+            ListId::Ahead => &self.ahead_sel,
+            ListId::Behind => &self.behind_sel,
+            ListId::History => &self.history_sel,
+            ListId::HistoryFiles => &self.hist_files_sel,
+            ListId::Modal => &self.modal_sel,
         }
     }
 
@@ -3074,6 +3345,8 @@ impl App {
                 };
                 apply(&mut self.hist_diff_scroll, n.saturating_sub(1));
             }
+            // The view clamps the far end; it knows the list's length.
+            ScrollId::Help => apply(&mut self.help_scroll, 200),
             ScrollId::List(list) => {
                 let (sel, len) = match list {
                     ListId::Repos => (&mut self.repos_sel, self.state.repos.len()),

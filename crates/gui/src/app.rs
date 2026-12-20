@@ -381,6 +381,20 @@ impl GitrustApp {
         }
     }
 
+    /// Opens the repository's page on GitHub / GitLab in the browser.
+    fn open_web(&mut self) {
+        let Some(snap) = &self.snapshot else { return };
+        let result = match &snap.web_url {
+            Some(url) => gitrust_core::web::open_in_browser(url),
+            None if !snap.has_remote => Err("This repository has no remote".into()),
+            None => Err("The remote is not on a web host (local path or unknown URL)".into()),
+        };
+        match result {
+            Ok(m) => self.notify(m, false),
+            Err(e) => self.notify(e, true),
+        }
+    }
+
     fn notify(&mut self, text: impl Into<String>, error: bool) {
         self.toast = Some(Toast {
             text: text.into(),
@@ -642,6 +656,17 @@ impl GitrustApp {
                 self.branch_filter.clear();
             }
 
+            let mut open_web = false;
+            if let Some(url) = &snap.web_url {
+                let btn = egui::Button::new(RichText::new("View on web").color(theme::TEXT_DIM))
+                    .frame(false)
+                    .min_size(vec2(0.0, 30.0));
+                open_web = ui
+                    .add(btn)
+                    .on_hover_text(format!("{url}  (Ctrl+Shift+G)"))
+                    .clicked();
+            }
+
             let (caption, label, action) = sync_action(snap);
             let busy_net = matches!(self.busy, Some(Op::Fetch | Op::Pull | Op::Push));
             let repo = self.current_repo().map(Path::to_path_buf);
@@ -704,6 +729,9 @@ impl GitrustApp {
                     }
                 }
             });
+            if open_web {
+                self.open_web();
+            }
             if let (Some(op), Some(repo)) = (start, repo) {
                 let job = match op {
                     Op::Pull => Job::Pull { repo },
@@ -2270,6 +2298,9 @@ impl eframe::App for GitrustApp {
         }
         if ctx.input(|i| i.key_pressed(Key::F5) || (i.modifiers.command && i.key_pressed(Key::R))) {
             self.refresh();
+        }
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::G)) {
+            self.open_web();
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.popup = Popup::None;

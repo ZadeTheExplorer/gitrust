@@ -570,7 +570,7 @@ fn draw_status(f: &mut Frame, cx: &mut Cx, area: Rect, app: &App) {
                 " c commit · x discard · S stash · z stashes · A amend · u undo · ? help · q quit "
             }
             Tab::History => " ← → commits/files · J K scroll diff · u undo · ? help · q quit ",
-            _ => " 1-4 tabs · r refresh · e open in IDE · b repos · ? help · q quit ",
+            _ => " 1-4 tabs · r refresh · e open in IDE · w web · b repos · ? help · q quit ",
         },
     };
     let hint_w = hints.chars().count() as u16;
@@ -784,7 +784,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut spans = vec![Span::raw(" "), Span::styled(name, theme::title())];
-    let (mut ahead, mut behind, mut has_remote) = (0, 0, false);
+    let (mut ahead, mut behind, mut has_remote, mut has_web) = (0, 0, false, false);
     if let Some(s) = &app.snapshot {
         spans.push(Span::styled(" / ", theme::dim()));
         spans.push(Span::styled(clean(&s.head_desc), theme::title()));
@@ -801,6 +801,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
             ));
         }
         (ahead, behind, has_remote) = (s.ahead, s.behind, s.has_remote);
+        has_web = s.web_url.is_some();
     }
     let left_w: u16 = spans.iter().map(|s| s.content.chars().count() as u16).sum();
     f.render_widget(Paragraph::new(Line::from(spans)), header);
@@ -826,6 +827,11 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         (pull_label.as_str(), Action::Pull, net(false)),
         (push_label.as_str(), Action::Push, net(ahead > 0)),
         ("Open in IDE", Action::OpenIdeRepo, Btn::Normal),
+        (
+            "View on web",
+            Action::OpenWeb,
+            if has_web { Btn::Normal } else { Btn::Disabled },
+        ),
         ("?", Action::Help, Btn::Normal),
     ];
     let bx = header.x + left_w + 2;
@@ -2685,6 +2691,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 k("f  p  P", "fetch, pull, push"),
                 k("r  F5", "refresh"),
                 k("e  /  E", "open selected file / repo in your IDE"),
+                k("w", "view the repository on GitHub / GitLab in the browser"),
                 k("Enter", "open repo · check out branch · open file"),
                 k("n  F2  D", "Branches: new, rename, delete branch"),
                 k(

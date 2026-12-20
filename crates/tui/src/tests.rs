@@ -236,6 +236,42 @@ fn double_click_branch_checks_it_out_and_wheel_scrolls() {
     assert_eq!(h.app.history_sel.selected, 0);
 }
 
+static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn record_url(url: &str) -> Result<String, String> {
+    OPENED.lock().unwrap().push(url.to_string());
+    Ok(format!("Opened {url}"))
+}
+
+#[test]
+fn view_on_web_opens_the_remote_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repo(tmp.path());
+    let mut h = Harness::new(AppState::default());
+    h.app.open_url = record_url;
+    h.app.open_repo(root.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+    // No remote: the button is there but does nothing.
+    assert!(h.screen().contains("View on web"));
+    h.typ("w");
+    assert!(OPENED.lock().unwrap().is_empty());
+
+    git2::Repository::open(&root)
+        .unwrap()
+        .remote("origin", "git@gitlab.corp.example:team/sub/app.git")
+        .unwrap();
+    h.app.do_action(Action::Refresh);
+    h.wait("web url", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.web_url.is_some())
+    });
+    h.click(|a| *a == Action::OpenWeb);
+    h.typ("w");
+    assert_eq!(
+        *OPENED.lock().unwrap(),
+        ["https://gitlab.corp.example/team/sub/app"; 2]
+    );
+}
+
 #[test]
 fn non_repo_folder_asks_and_remembers() {
     let tmp = tempfile::tempdir().unwrap();

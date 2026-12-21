@@ -21,6 +21,7 @@ use gitrust_core::ide;
 use gitrust_core::logging::FrameStats;
 use gitrust_core::partial::{Check, Reload, Selection};
 use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
+use gitrust_core::sync::{AutoFetch, SyncAction};
 use gitrust_core::text::{ago, plural, split_path};
 use gitrust_core::worker::{Event, Job, Op, Worker};
 
@@ -210,6 +211,7 @@ pub struct GitrustApp {
     description: String,
 
     busy: Option<Op>,
+    auto_fetch: AutoFetch,
     progress: Option<String>,
     toast: Option<Toast>,
 
@@ -266,6 +268,7 @@ impl GitrustApp {
             summary: String::new(),
             description: String::new(),
             busy: None,
+            auto_fetch: AutoFetch::default(),
             progress: None,
             toast: None,
             popup: Popup::None,
@@ -490,6 +493,11 @@ impl GitrustApp {
                                 self.selected_file = snap.changes.first().map(|c| c.path.clone());
                             }
                             self.first_layout |= self.snapshot.is_none();
+                            if let Some(repo) = self.current_repo().map(Path::to_path_buf)
+                                && self.auto_fetch.on_snapshot(&repo, &snap)
+                            {
+                                self.worker.run(Job::AutoFetch { repo });
+                            }
                             self.snapshot = Some(snap);
                             self.snap_error = None;
                             self.files_view.invalidate();
@@ -523,10 +531,26 @@ impl GitrustApp {
                     }
                 }
                 Event::Progress(p) => self.progress = Some(p),
+                Event::AutoFetched { repo, result } => {
+                    self.auto_fetch.finished(&repo);
+                    if self.current_repo() == Some(repo.as_path()) {
+                        match result {
+                            // New remote commits show up as ↓N on the button.
+                            Ok(_) => self.refresh(),
+                            Err(e) => self.notify(format!("Auto fetch failed: {e}"), false),
+                        }
+                    }
+                }
                 Event::OpDone { op, result } => {
                     if op.exclusive() {
                         self.busy = None;
                         self.progress = None;
+                    }
+                    if matches!(op, Op::Fetch | Op::Pull | Op::Sync)
+                        && result.is_ok()
+                        && let Some(repo) = self.current_repo().map(Path::to_path_buf)
+                    {
+                        self.auto_fetch.fetched_now(&repo);
                     }
                     match result {
                         Ok(msg) => {
@@ -742,66 +766,130 @@ impl GitrustApp {
                     .clicked();
             }
 
-            let (caption, label, action) = sync_action(snap);
-            let busy_net = matches!(self.busy, Some(Op::Fetch | Op::Pull | Op::Push));
+            let action = SyncAction::for_snapshot(snap);
+            let busy_net = matches!(self.busy, Some(Op::Fetch | Op::Pull | Op::Push | Op::Sync));
             let repo = self.current_repo().map(Path::to_path_buf);
+            let auto_fetching = repo.is_some() && self.auto_fetch.running() == repo.as_deref();
             let idle = self.busy.is_none();
+            let (ahead, behind, tracked) = (snap.ahead, snap.behind, snap.upstream.is_some());
             let mut start = None;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add_space(4.0);
                 if busy_net {
                     let text = self
-                        .busy
-                        .map(|b| format!("{}…", b.label()))
+                        .progress
+                        .clone()
+                        .or_else(|| self.busy.map(|b| format!("{}…", b.label())))
                         .unwrap_or_default();
-                    ui.label(RichText::new(text).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(clip(&text, 48)).color(theme::TEXT_DIM));
                     ui.spinner();
                     return;
                 }
-                match action {
-                    None => {
-                        ui.label(RichText::new(caption).color(theme::TEXT_DIM))
-                            .on_hover_text("Add a remote to this repository to push and pull");
-                    }
-                    Some(op) => {
-                        // Fetch alone is the quiet text button; anything
-                        // else is the main action next to it.
-                        if op != Op::Fetch {
-                            let shares = op == Op::Push;
-                            let text =
-                                RichText::new(&label).font(theme::semibold(theme::SIZE_BODY));
-                            let btn = if shares {
-                                egui::Button::new(text.color(theme::ON_ACCENT)).fill(theme::ACCENT)
-                            } else {
-                                egui::Button::new(text).fill(theme::SURFACE_HI)
+                let Some(op) = action.op() else {
+                    ui.label(RichText::new(action.caption()).color(theme::TEXT_DIM))
+                        .on_hover_text("Add a remote to this repository to push and pull");
+                    return;
+                };
+                // Split button: the main action, and ▾ for the single steps.
+                ui.spacing_mut().item_spacing.x = 1.0;
+                let fill = if action.shares() {
+                    theme::ACCENT
+                } else {
+                    theme::SURFACE_HI
+                };
+                let fg = if action.shares() {
+                    theme::ON_ACCENT
+                } else {
+                    theme::TEXT
+                };
+                let more = egui::Button::new(RichText::new("▾").color(fg))
+                    .fill(fill)
+                    .corner_radius(egui::CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 4,
+                        se: 4,
+                    })
+                    .min_size(vec2(22.0, 30.0));
+                ui.add_enabled_ui(idle, |ui| {
+                    let (resp, _) =
+                        egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
+                            ui.set_min_width(190.0);
+                            let item = |ui: &mut Ui, label: String, hint: &str, enabled: bool| {
+                                ui.add_enabled(enabled, egui::Button::new(label).frame(false))
+                                    .on_hover_text(hint)
+                                    .on_disabled_hover_text(hint)
+                                    .clicked()
                             };
-                            if ui
-                                .add_enabled(idle, btn.min_size(vec2(0.0, 30.0)))
-                                .on_hover_text(caption)
-                                .clicked()
-                            {
-                                start = Some(op);
+                            if item(ui, "Fetch".into(), "Check the remote for new commits", true) {
+                                start = Some(Op::Fetch);
                             }
-                        }
-                        let fetch = egui::Button::new(
-                            RichText::new(if op == Op::Fetch {
-                                label.as_str()
+                            let pull = if behind > 0 {
+                                format!("Pull ↓{behind}")
                             } else {
-                                "Fetch"
-                            })
-                            .color(theme::TEXT_DIM),
-                        )
-                        .frame(false)
-                        .min_size(vec2(0.0, 30.0));
-                        if ui
-                            .add_enabled(idle, fetch)
-                            .on_hover_text("Check the remote for new commits")
-                            .clicked()
-                        {
-                            start = Some(Op::Fetch);
-                        }
-                    }
+                                "Pull".into()
+                            };
+                            let pull_hint = if tracked {
+                                "Fetch, then bring the remote's commits into this branch"
+                            } else {
+                                "This branch is not on the remote yet"
+                            };
+                            if item(ui, pull, pull_hint, tracked) {
+                                start = Some(Op::Pull);
+                            }
+                            let push = if !tracked {
+                                "Publish branch".to_string()
+                            } else if ahead > 0 {
+                                format!("Push ↑{ahead}")
+                            } else {
+                                "Push".into()
+                            };
+                            if item(
+                                ui,
+                                push,
+                                "Push only. Rejected if the remote has commits you don't",
+                                true,
+                            ) {
+                                start = Some(Op::Push);
+                            }
+                            if tracked {
+                                ui.separator();
+                                if item(
+                                    ui,
+                                    "Sync (pull, then push)".into(),
+                                    "Fetch, pull if behind, push if ahead",
+                                    true,
+                                ) {
+                                    start = Some(Op::Sync);
+                                }
+                            }
+                        });
+                    resp.on_hover_text("Fetch, pull or push on its own");
+                });
+                let text = RichText::new(action.label())
+                    .font(theme::semibold(theme::SIZE_BODY))
+                    .color(fg);
+                let main = egui::Button::new(text)
+                    .fill(fill)
+                    .corner_radius(egui::CornerRadius {
+                        nw: 4,
+                        sw: 4,
+                        ne: 0,
+                        se: 0,
+                    })
+                    .min_size(vec2(0.0, 30.0));
+                if ui
+                    .add_enabled(idle, main)
+                    .on_hover_text(action.caption())
+                    .clicked()
+                {
+                    start = Some(op);
+                }
+                if auto_fetching {
+                    ui.add_space(8.0);
+                    ui.spinner()
+                        .on_hover_text("Checking the remote for new commits");
                 }
             });
             if open_web {
@@ -811,6 +899,7 @@ impl GitrustApp {
                 let job = match op {
                     Op::Pull => Job::Pull { repo },
                     Op::Push => Job::Push { repo },
+                    Op::Sync => Job::Sync { repo },
                     _ => Job::Fetch { repo },
                 };
                 self.start_op(op, job);
@@ -2764,40 +2853,6 @@ fn kind_color(k: ChangeKind) -> Color32 {
         ChangeKind::Renamed => theme::RENAMED,
         ChangeKind::Conflicted => theme::CONFLICT,
     }
-}
-
-/// Picks the primary sync action for the toolbar, GitHub-Desktop style.
-fn sync_action(snap: &Snapshot) -> (&'static str, String, Option<Op>) {
-    if !snap.has_remote {
-        return ("No remote, local only", String::new(), None);
-    }
-    if snap.head_branch.is_some() && snap.upstream.is_none() {
-        return ("Not on remote yet", "Publish branch".into(), Some(Op::Push));
-    }
-    if snap.behind > 0 {
-        let extra = if snap.ahead > 0 {
-            format!("  ↑{}", snap.ahead)
-        } else {
-            String::new()
-        };
-        return (
-            "Remote has new commits",
-            format!("Pull ↓{}{extra}", snap.behind),
-            Some(Op::Pull),
-        );
-    }
-    if snap.ahead > 0 {
-        return (
-            "Ready to share",
-            format!("Push ↑{}", snap.ahead),
-            Some(Op::Push),
-        );
-    }
-    (
-        "Up to date with the remote",
-        "Fetch".into(),
-        Some(Op::Fetch),
-    )
 }
 
 /// One part of the header breadcrumb: optional small caption, the value

@@ -13,7 +13,9 @@ use gitrust_core::ide;
 use gitrust_core::partial::{Check, Selection};
 use gitrust_core::rebase::Action as PlanAction;
 use gitrust_core::state::{NoRepoAction, default_path};
+use gitrust_core::sync::SyncAction;
 use gitrust_core::text::{ago, plural, split_path};
+use gitrust_core::worker::Op;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -878,7 +880,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut spans = vec![Span::raw(" "), Span::styled(name, theme::title())];
-    let (mut ahead, mut behind, mut has_remote, mut has_web) = (0, 0, false, false);
+    let (mut has_remote, mut has_web) = (false, false);
     if let Some(s) = &app.snapshot {
         spans.push(Span::styled(" / ", theme::dim()));
         spans.push(Span::styled(clean(&s.head_desc), theme::title()));
@@ -894,32 +896,42 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 Style::default().fg(theme::CONFLICT),
             ));
         }
-        (ahead, behind, has_remote) = (s.ahead, s.behind, s.has_remote);
+        has_remote = s.has_remote;
         has_web = s.web_url.is_some();
+    }
+    if app.repo.is_some() && app.auto_fetch.running() == app.repo.as_deref() {
+        spans.push(Span::styled("  checking remote…", theme::dim()));
     }
     let left_w: u16 = spans.iter().map(|s| s.content.chars().count() as u16).sum();
     f.render_widget(Paragraph::new(Line::from(spans)), header);
-    let net = |primary: bool| match (has_remote, app.busy.is_some(), primary) {
-        (false, _, _) | (_, true, _) => Btn::Disabled,
-        (_, _, true) => Btn::Primary,
-        _ => Btn::Normal,
+    // One sync button (fetch → pull → push as needed) plus ▾ for the
+    // single steps.
+    let action = app
+        .snapshot
+        .as_ref()
+        .map(SyncAction::for_snapshot)
+        .unwrap_or(SyncAction::NoRemote);
+    let sync_label = match app.busy {
+        Some(op @ (Op::Fetch | Op::Pull | Op::Push | Op::Sync)) => format!("{}…", op.label()),
+        _ => action.label(),
     };
-    let pull_label = if behind > 0 {
-        format!("Pull ↓{behind}")
+    let sync_btn = if !has_remote || app.busy.is_some() {
+        Btn::Disabled
+    } else if action.shares() {
+        Btn::Primary
     } else {
-        "Pull".into()
+        Btn::Normal
     };
-    let push_label = if ahead > 0 {
-        format!("Push ↑{ahead}")
+    let menu_btn = if !has_remote || app.busy.is_some() {
+        Btn::Disabled
     } else {
-        "Push".into()
+        Btn::Normal
     };
     let items = [
         ("Repos", Action::GoRepos, Btn::Normal),
         ("Refresh", Action::Refresh, Btn::Normal),
-        ("Fetch", Action::Fetch, net(false)),
-        (pull_label.as_str(), Action::Pull, net(false)),
-        (push_label.as_str(), Action::Push, net(ahead > 0)),
+        (sync_label.as_str(), Action::Sync, sync_btn),
+        ("▾", Action::SyncMenu, menu_btn),
         ("Open in IDE", Action::OpenIdeRepo, Btn::Normal),
         (
             "Web",
@@ -939,6 +951,9 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         &items,
         true,
     );
+    if let Some((r, _)) = cx.hits.iter().find(|(_, a)| *a == Action::SyncMenu) {
+        app.sync_menu_x = r.x;
+    }
 
     // Tabs
     let mut x = tabs.x + 1;
@@ -2992,6 +3007,48 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 );
             }
         }
+        Modal::SyncMenu { x } => {
+            // Click anywhere outside closes it.
+            cx.hit(area, Action::ModalCancel);
+            let items = app.sync_menu_items();
+            let w = items
+                .iter()
+                .map(|(l, _, _)| l.chars().count() as u16)
+                .max()
+                .unwrap_or(10)
+                + 6;
+            let h = items.len() as u16 + 2;
+            let x = x.saturating_add(3).saturating_sub(w).max(area.x);
+            let b = Rect::new(x, area.y + 1, w, h).intersection(area);
+            f.render_widget(Clear, b);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme::FOCUS))
+                .style(Style::default().bg(theme::SURFACE).fg(theme::TEXT));
+            let inner = block.inner(b);
+            f.render_widget(block, b);
+            for (i, (label, _, enabled)) in items.iter().enumerate() {
+                let r = row(inner, i as u16);
+                let style = if !enabled {
+                    theme::dim()
+                } else if i == app.modal_sel.selected || cx.hovered(r) {
+                    Style::default()
+                        .fg(theme::TEXT)
+                        .bg(theme::PANEL)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme::TEXT)
+                };
+                f.render_widget(
+                    Paragraph::new(Span::styled(format!(" {label}"), style)).style(style),
+                    r,
+                );
+                if *enabled {
+                    cx.hit(r, Action::Activate(ListId::Modal, i));
+                }
+            }
+        }
         Modal::Rewrite => draw_rewrite(f, cx, area, app),
         Modal::Help => {
             let b = centered(area, 80, 40);
@@ -3050,7 +3107,11 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                     "F6  F7",
                     "continue / abort a merge or rebase stopped on conflicts",
                 ),
-                k("f  p  P", "fetch, pull, push"),
+                k(
+                    "y  Y",
+                    "sync (fetch, pull if behind, push if ahead) / sync menu",
+                ),
+                k("f  p  P", "fetch, pull, push on their own"),
                 k("r  F5", "refresh"),
                 k("e  /  E", "open selected file / repo in your IDE"),
                 k("w", "view the repository on GitHub / GitLab in the browser"),

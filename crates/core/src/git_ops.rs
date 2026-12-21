@@ -13,7 +13,7 @@ use git2::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
-fn err<E: std::fmt::Display>(e: E) -> String {
+pub(crate) fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
@@ -1116,7 +1116,7 @@ pub(crate) fn git_cli_env(repo_path: &Path, args: &[&str], env: &[(&str, &str)])
 }
 
 /// Remote for the current branch's upstream, else "origin", else the first.
-fn pick_remote(repo: &Repository) -> Result<String> {
+pub(crate) fn pick_remote(repo: &Repository) -> Result<String> {
     if let Ok(head) = repo.head()
         && let Ok(refname) = head.name()
         && let Ok(buf) = repo.branch_upstream_remote(refname)
@@ -1190,16 +1190,28 @@ pub fn pull(repo_path: &Path, progress: Progress) -> Result<String> {
             return git_cli_net(
                 repo_path,
                 url.as_deref(),
-                &["pull", "--no-rebase", "--no-edit"],
+                &["pull", "--rebase", "--no-autostash"],
             )
             .map(|_| format!("Pulled {branch_name} (git CLI)"));
         }
         return Err(err(e));
     }
+    merge_upstream(&repo, &branch_name, progress)
+}
 
+/// Brings the fetched upstream into the current branch: fast-forward when
+/// there are no local commits, else rebase them on top (Patrick's choice,
+/// 2026-12-21: no merge commits from pull). Local only: fetch first.
+/// A rebase that stops on conflicts is an `Err`, so sync never pushes a
+/// half-finished rebase; the conflict panel takes over from there.
+pub(crate) fn merge_upstream(
+    repo: &Repository,
+    branch_name: &str,
+    progress: Progress,
+) -> Result<String> {
     // Re-resolve upstream after fetch updated it.
     let branch = repo
-        .find_branch(&branch_name, BranchType::Local)
+        .find_branch(branch_name, BranchType::Local)
         .map_err(err)?;
     let upstream = branch.upstream().map_err(err)?;
     let up_ref = upstream.into_reference();
@@ -1230,28 +1242,22 @@ pub fn pull(repo_path: &Path, progress: Progress) -> Result<String> {
         return Ok(format!("Fast-forwarded {branch_name}"));
     }
 
-    // True merge.
-    progress("Merging…".into());
-    let mut co = git2::build::CheckoutBuilder::new();
-    co.safe();
-    repo.merge(&[&their], None, Some(&mut co)).map_err(err)?;
-    let mut index = repo.index().map_err(err)?;
-    if index.has_conflicts() {
-        return Err("Pull produced merge conflicts. Resolve them, then commit.".into());
+    // Both sides moved: replay our commits on top of the upstream.
+    let onto = up_ref.shorthand().unwrap_or("upstream").to_string();
+    progress(format!("Rebasing {branch_name} onto {onto}…"));
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "Cannot pull into a bare repository".to_string())?;
+    let msg = crate::branch_ops::rebase_onto(workdir, &onto)?;
+    if matches!(
+        Repository::open(workdir).map(|r| r.state()),
+        Ok(git2::RepositoryState::Rebase
+            | git2::RepositoryState::RebaseInteractive
+            | git2::RepositoryState::RebaseMerge)
+    ) {
+        return Err(msg);
     }
-    let tree_id = index.write_tree().map_err(err)?;
-    let tree = repo.find_tree(tree_id).map_err(err)?;
-    let sig = repo.signature().map_err(err)?;
-    let ours = repo.head().and_then(|h| h.peel_to_commit()).map_err(err)?;
-    let theirs = repo.find_commit(their.id()).map_err(err)?;
-    let msg = format!(
-        "Merge branch '{}' into {branch_name}",
-        up_ref.shorthand().unwrap_or("upstream")
-    );
-    repo.commit(Some("HEAD"), &sig, &sig, &msg, &tree, &[&ours, &theirs])
-        .map_err(err)?;
-    repo.cleanup_state().map_err(err)?;
-    Ok(format!("Merged upstream into {branch_name}"))
+    Ok(msg)
 }
 
 pub fn push(repo_path: &Path, progress: Progress) -> Result<String> {
@@ -1970,7 +1976,15 @@ mod tests {
         commit(&b, &["b.txt".into()], "b only", false).unwrap();
         assert!(push(&b, &noop).is_err(), "non-fast-forward push must fail");
         let msg = pull(&b, &noop).unwrap();
-        assert!(msg.contains("Merged"), "{msg}");
+        assert!(msg.contains("Rebased 1 commit"), "{msg}");
+        let parents = Repository::open(&b)
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .parent_count();
+        assert_eq!(parents, 1, "rebase, not a merge commit");
         assert!(b.join("a.txt").exists() && b.join("b.txt").exists());
         push(&b, &noop).unwrap();
 
@@ -1984,6 +1998,87 @@ mod tests {
         assert_eq!(s.upstream.as_deref(), Some("origin/topic"));
         let _ = branch;
     }
+
+    #[test]
+    fn sync_publishes_then_pulls_and_pushes_in_one_go() {
+        use crate::sync::{SyncAction, sync};
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_dir = tmp.path().join("remote.git");
+        Repository::init_bare(&remote_dir).unwrap();
+        let url = remote_dir.to_str().unwrap();
+
+        // Unpublished branch: sync publishes it.
+        let a = new_repo(&tmp.path().join("a"));
+        Repository::open(&a).unwrap().remote("origin", url).unwrap();
+        write(&a, "f.txt", "1\n");
+        commit(&a, &["f.txt".into()], "c1", false).unwrap();
+        assert_eq!(
+            SyncAction::for_snapshot(&snapshot(&a).unwrap()),
+            SyncAction::Publish
+        );
+        sync(&a, &noop).unwrap();
+        assert!(snapshot(&a).unwrap().upstream.is_some());
+
+        let b = tmp.path().join("b");
+        Repository::clone(url, &b).unwrap();
+        {
+            let mut cfg = Repository::open(&b).unwrap().config().unwrap();
+            cfg.set_str("user.name", "B").unwrap();
+            cfg.set_str("user.email", "b@example.com").unwrap();
+        }
+
+        // Both sides commit. B has not fetched, so it only knows it's ahead;
+        // the "Push" button still pulls A's commit first, then pushes.
+        write(&a, "a.txt", "a\n");
+        commit(&a, &["a.txt".into()], "a only", false).unwrap();
+        push(&a, &noop).unwrap();
+        write(&b, "b.txt", "b\n");
+        commit(&b, &["b.txt".into()], "b only", false).unwrap();
+        assert_eq!(
+            SyncAction::for_snapshot(&snapshot(&b).unwrap()),
+            SyncAction::Push { ahead: 1 }
+        );
+        let msg = sync(&b, &noop).unwrap();
+        assert!(msg.starts_with("Pulled 1, pushed 1"), "{msg}");
+        let s = snapshot(&b).unwrap();
+        assert_eq!((s.ahead, s.behind), (0, 0));
+        assert!(b.join("a.txt").exists() && b.join("b.txt").exists());
+
+        // A is now behind: sync pulls (fast-forward) and has nothing to push.
+        let msg = sync(&a, &noop).unwrap();
+        assert!(msg.starts_with("Pulled 1 on"), "{msg}");
+        assert!(a.join("b.txt").exists());
+
+        // Nothing moved: up to date.
+        let msg = sync(&a, &noop).unwrap();
+        assert!(msg.ends_with("is up to date"), "{msg}");
+
+        // Same line changed on both sides: the rebase stops, nothing is
+        // pushed, and the repo is left mid-rebase for the conflict panel.
+        write(&a, "f.txt", "from a\n");
+        commit(&a, &["f.txt".into()], "a edits f", false).unwrap();
+        push(&a, &noop).unwrap();
+        write(&b, "f.txt", "from b\n");
+        commit(&b, &["f.txt".into()], "b edits f", false).unwrap();
+        let before = Repository::open(&remote_dir)
+            .unwrap()
+            .head()
+            .unwrap()
+            .target();
+        let e = sync(&b, &noop).unwrap_err();
+        assert!(e.contains("Rebase stopped"), "{e}");
+        assert_eq!(
+            Repository::open(&remote_dir)
+                .unwrap()
+                .head()
+                .unwrap()
+                .target(),
+            before,
+            "nothing pushed"
+        );
+        assert!(snapshot(&b).unwrap().in_progress.is_some());
+    }
+
     #[test]
     fn history_and_commit_diff() {
         let tmp = tempfile::tempdir().unwrap();

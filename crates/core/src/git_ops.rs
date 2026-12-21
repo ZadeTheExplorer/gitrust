@@ -13,7 +13,7 @@ use git2::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
-fn err<E: std::fmt::Display>(e: E) -> String {
+pub(crate) fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
@@ -1116,7 +1116,7 @@ pub(crate) fn git_cli_env(repo_path: &Path, args: &[&str], env: &[(&str, &str)])
 }
 
 /// Remote for the current branch's upstream, else "origin", else the first.
-fn pick_remote(repo: &Repository) -> Result<String> {
+pub(crate) fn pick_remote(repo: &Repository) -> Result<String> {
     if let Ok(head) = repo.head()
         && let Ok(refname) = head.name()
         && let Ok(buf) = repo.branch_upstream_remote(refname)
@@ -1196,10 +1196,19 @@ pub fn pull(repo_path: &Path, progress: Progress) -> Result<String> {
         }
         return Err(err(e));
     }
+    merge_upstream(&repo, &branch_name, progress)
+}
 
+/// Brings the fetched upstream into the current branch (fast-forward, else
+/// a merge commit). Local only: fetch first.
+pub(crate) fn merge_upstream(
+    repo: &Repository,
+    branch_name: &str,
+    progress: Progress,
+) -> Result<String> {
     // Re-resolve upstream after fetch updated it.
     let branch = repo
-        .find_branch(&branch_name, BranchType::Local)
+        .find_branch(branch_name, BranchType::Local)
         .map_err(err)?;
     let upstream = branch.upstream().map_err(err)?;
     let up_ref = upstream.into_reference();
@@ -1984,6 +1993,62 @@ mod tests {
         assert_eq!(s.upstream.as_deref(), Some("origin/topic"));
         let _ = branch;
     }
+
+    #[test]
+    fn sync_publishes_then_pulls_and_pushes_in_one_go() {
+        use crate::sync::{SyncAction, sync};
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_dir = tmp.path().join("remote.git");
+        Repository::init_bare(&remote_dir).unwrap();
+        let url = remote_dir.to_str().unwrap();
+
+        // Unpublished branch: sync publishes it.
+        let a = new_repo(&tmp.path().join("a"));
+        Repository::open(&a).unwrap().remote("origin", url).unwrap();
+        write(&a, "f.txt", "1\n");
+        commit(&a, &["f.txt".into()], "c1", false).unwrap();
+        assert_eq!(
+            SyncAction::for_snapshot(&snapshot(&a).unwrap()),
+            SyncAction::Publish
+        );
+        sync(&a, &noop).unwrap();
+        assert!(snapshot(&a).unwrap().upstream.is_some());
+
+        let b = tmp.path().join("b");
+        Repository::clone(url, &b).unwrap();
+        {
+            let mut cfg = Repository::open(&b).unwrap().config().unwrap();
+            cfg.set_str("user.name", "B").unwrap();
+            cfg.set_str("user.email", "b@example.com").unwrap();
+        }
+
+        // Both sides commit. B has not fetched, so it only knows it's ahead;
+        // the "Push" button still pulls A's commit first, then pushes.
+        write(&a, "a.txt", "a\n");
+        commit(&a, &["a.txt".into()], "a only", false).unwrap();
+        push(&a, &noop).unwrap();
+        write(&b, "b.txt", "b\n");
+        commit(&b, &["b.txt".into()], "b only", false).unwrap();
+        assert_eq!(
+            SyncAction::for_snapshot(&snapshot(&b).unwrap()),
+            SyncAction::Push { ahead: 1 }
+        );
+        let msg = sync(&b, &noop).unwrap();
+        assert!(msg.starts_with("Pulled 1, pushed 2"), "{msg}");
+        let s = snapshot(&b).unwrap();
+        assert_eq!((s.ahead, s.behind), (0, 0));
+        assert!(b.join("a.txt").exists() && b.join("b.txt").exists());
+
+        // A is now behind: sync pulls (fast-forward) and has nothing to push.
+        let msg = sync(&a, &noop).unwrap();
+        assert!(msg.starts_with("Pulled 2 on"), "{msg}");
+        assert!(a.join("b.txt").exists());
+
+        // Nothing moved: up to date.
+        let msg = sync(&a, &noop).unwrap();
+        assert!(msg.ends_with("is up to date"), "{msg}");
+    }
+
     #[test]
     fn history_and_commit_diff() {
         let tmp = tempfile::tempdir().unwrap();

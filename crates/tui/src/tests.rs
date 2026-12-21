@@ -1479,3 +1479,107 @@ fn default_terminal_size_pans_resizes_and_drags_scrollbars() {
     key(&mut h, KeyCode::Char('x'));
     assert!(h.app.modal.is_none());
 }
+
+#[test]
+fn auto_fetch_on_open_and_one_sync_button() {
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = tmp.path().join("remote.git");
+    git2::Repository::init_bare(&remote).unwrap();
+    let url = remote.to_str().unwrap();
+    let a = repo(&tmp.path().join("a"));
+    git2::Repository::open(&a)
+        .unwrap()
+        .remote("origin", url)
+        .unwrap();
+    git_ops::push(&a, &|_| {}).unwrap();
+    let b = tmp.path().join("b");
+    let r = git2::Repository::clone(url, &b).unwrap();
+    let mut cfg = r.config().unwrap();
+    cfg.set_str("user.name", "B").unwrap();
+    cfg.set_str("user.email", "b@example.com").unwrap();
+    // A moves on after B cloned; B doesn't know yet.
+    fs::write(a.join("new.txt"), "x\n").unwrap();
+    commit(&a, &["new.txt".into()], "from a", false).unwrap();
+    git_ops::push(&a, &|_| {}).unwrap();
+
+    let mut h = Harness::new(AppState::default());
+    // Windows Terminal's default size: the header must still fit.
+    h.term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    // GITRUST_DUMP_DIR=… also writes the screens as HTML.
+    let dump = std::env::var("GITRUST_DUMP_DIR").ok().map(PathBuf::from);
+    let shot = |h: &mut Harness, name: &str| {
+        h.draw();
+        if let Some(dir) = &dump {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join(format!("{name}.html")),
+                to_html(h.term.backend().buffer()),
+            )
+            .unwrap();
+        }
+    };
+    h.app.open_repo(b.clone());
+    // Opening the repo fetches in the background: ↓1 shows without a click.
+    h.wait("auto fetch", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.behind == 1)
+    });
+    assert!(h.screen().lines().next().unwrap().contains("Pull ↓1"));
+    assert!(!h.screen().lines().next().unwrap().contains(" Fetch "));
+
+    // Local commit too: the button now pulls and pushes in one go.
+    fs::write(b.join("mine.txt"), "y\n").unwrap();
+    commit(&b, &["mine.txt".into()], "from b", false).unwrap();
+    h.app.do_action(Action::Refresh);
+    h.wait("ahead", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.ahead == 1)
+    });
+    assert!(
+        h.screen()
+            .lines()
+            .next()
+            .unwrap()
+            .contains("Pull ↓1 · Push ↑1")
+    );
+    assert!(
+        h.screen().lines().next().unwrap().contains(" ? "),
+        "header fits"
+    );
+    shot(&mut h, "tui-sync-button");
+    h.click(|a| *a == Action::Sync);
+    h.wait("sync", |a| {
+        a.busy.is_none()
+            && a.snapshot
+                .as_ref()
+                .is_some_and(|s| s.ahead == 0 && s.behind == 0)
+    });
+    assert!(b.join("new.txt").exists());
+    let head = git2::Repository::open(&b).unwrap().head().unwrap().target();
+    let remote_head = git2::Repository::open(&remote)
+        .unwrap()
+        .head()
+        .unwrap()
+        .target();
+    assert_eq!(head, remote_head, "pushed after pulling");
+
+    // ▾ opens the single steps; Esc closes.
+    h.click(|a| *a == Action::SyncMenu);
+    assert!(matches!(h.app.modal, Some(Modal::SyncMenu { .. })));
+    let s = h.screen();
+    for item in ["Fetch", "Pull", "Push", "Sync (pull, then push)"] {
+        assert!(s.contains(item), "{item} missing:\n{s}");
+    }
+    shot(&mut h, "tui-sync-menu");
+    key(&mut h, KeyCode::Esc);
+    assert!(h.app.modal.is_none());
+    // Picking Fetch from the menu runs it.
+    h.click(|a| *a == Action::SyncMenu);
+    h.click(|a| *a == Action::Activate(ListId::Modal, 0));
+    assert!(h.app.modal.is_none());
+    h.wait("fetch", |a| a.busy.is_none());
+    assert!(
+        h.app
+            .status
+            .as_ref()
+            .is_some_and(|(m, err, _)| !err && m.contains("Fetched"))
+    );
+}

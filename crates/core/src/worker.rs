@@ -19,6 +19,7 @@ use crate::git_ops::{self, CommitInfo, FileChange, FileDiff, Snapshot};
 use crate::logging::{self, Ms};
 use crate::partial::PartialFile;
 use crate::rebase::{self, RebasePlan};
+use crate::sync;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -29,6 +30,8 @@ pub enum Op {
     Fetch,
     Pull,
     Push,
+    /// Fetch, pull if behind, push if ahead (the main sync button).
+    Sync,
     AddRepo,
     Undo,
     Stash,
@@ -55,6 +58,7 @@ impl Op {
             Op::Fetch => "Fetching",
             Op::Pull => "Pulling",
             Op::Push => "Pushing",
+            Op::Sync => "Syncing",
             Op::AddRepo => "Opening repository",
             Op::Undo => "Undoing commit",
             Op::Stash => "Stashing",
@@ -132,6 +136,17 @@ pub enum Job {
         repo: PathBuf,
     },
     Push {
+        repo: PathBuf,
+    },
+    /// See [`sync::sync`].
+    Sync {
+        repo: PathBuf,
+    },
+    /// Background fetch after opening a repo or switching branch. Not an
+    /// [`Op`]: it never blocks the UI, reports through
+    /// [`Event::AutoFetched`] and waits for (or holds) the repo lock so it
+    /// can't overlap a checkout, commit or other ref-writing job.
+    AutoFetch {
         repo: PathBuf,
     },
     AddRepo {
@@ -281,6 +296,10 @@ pub enum Event {
         result: git_ops::Result<RebasePlan>,
     },
     BranchDeleted(git_ops::Result<DeleteOutcome>),
+    AutoFetched {
+        repo: PathBuf,
+        result: git_ops::Result<String>,
+    },
 }
 
 /// Appends how long a heavier operation took to its success message, so
@@ -314,6 +333,8 @@ impl Job {
             Job::Fetch { .. } => "fetch",
             Job::Pull { .. } => "pull",
             Job::Push { .. } => "push",
+            Job::Sync { .. } => "sync",
+            Job::AutoFetch { .. } => "auto_fetch",
             Job::AddRepo { .. } => "add_repo",
             Job::Compare { .. } => "compare",
             Job::CompareDiff { .. } => "compare_diff",
@@ -338,6 +359,37 @@ impl Job {
         }
     }
 
+    /// The repository whose refs, index or work tree this job writes.
+    /// Such jobs take that repo's lock, so a background auto fetch never
+    /// runs at the same time as a checkout, commit or pull (libgit2's
+    /// reftable backend has no ref locking of its own).
+    fn writes_repo(&self) -> Option<&Path> {
+        match self {
+            Job::Commit { repo, .. }
+            | Job::Discard { repo, .. }
+            | Job::Checkout { repo, .. }
+            | Job::CreateBranch { repo, .. }
+            | Job::Fetch { repo }
+            | Job::Pull { repo }
+            | Job::Push { repo }
+            | Job::Sync { repo }
+            | Job::AutoFetch { repo }
+            | Job::Undo { repo }
+            | Job::Stash { repo }
+            | Job::StashPop { repo, .. }
+            | Job::StashDrop { repo, .. }
+            | Job::RewriteCommits { repo, .. }
+            | Job::ContinueOp { repo }
+            | Job::AbortOp { repo }
+            | Job::MarkResolved { repo, .. }
+            | Job::Merge { repo, .. }
+            | Job::Rebase { repo, .. }
+            | Job::RenameBranch { repo, .. }
+            | Job::DeleteBranch { repo, .. } => Some(repo),
+            _ => None,
+        }
+    }
+
     /// Inputs worth logging (repo folder name, sizes). No tokens or messages.
     fn log_details(&self) -> String {
         fn repo_name(p: &Path) -> String {
@@ -359,6 +411,8 @@ impl Job {
             | Job::Fetch { repo }
             | Job::Pull { repo }
             | Job::Push { repo }
+            | Job::Sync { repo }
+            | Job::AutoFetch { repo }
             | Job::Compare { repo, .. }
             | Job::CompareDiff { repo, .. }
             | Job::Undo { repo }
@@ -467,9 +521,22 @@ impl Event {
                 res(result, |r: &Vec<_>| format!("repos={}", r.len()))
             }
             Event::BranchDeleted(r) => res(r, |_| String::new()),
+            Event::AutoFetched { result, .. } => res(result, none),
             Event::Progress(_) => String::new(),
         }
     }
+}
+
+/// One mutex per repository path, shared by every job thread.
+fn repo_lock(repo: &Path) -> Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.entry(repo.to_path_buf()).or_default().clone()
 }
 
 /// Timing carried alongside a finished job's event, logged when the UI is
@@ -590,6 +657,10 @@ impl Worker {
             .name("gitrust-job".into())
             .spawn(move || {
                 let _running = running;
+                let lock = job.writes_repo().map(repo_lock);
+                let _guard = lock
+                    .as_ref()
+                    .map(|l| l.lock().unwrap_or_else(|p| p.into_inner()));
                 let started = Instant::now();
                 let send = |e: Event| {
                     let timing = match (&log, &e) {
@@ -674,6 +745,12 @@ impl Worker {
                     Job::Fetch { repo } => done(Op::Fetch, git_ops::fetch(&repo, &progress)),
                     Job::Pull { repo } => done(Op::Pull, git_ops::pull(&repo, &progress)),
                     Job::Push { repo } => done(Op::Push, git_ops::push(&repo, &progress)),
+                    Job::Sync { repo } => done(Op::Sync, timed(|| sync::sync(&repo, &progress))),
+                    Job::AutoFetch { repo } => {
+                        // Quiet: no progress lines over a user op's status.
+                        let result = git_ops::fetch(&repo, &|_| {});
+                        send(Event::AutoFetched { repo, result })
+                    }
                     Job::AddRepo { path, init } => {
                         let r = if init {
                             git_ops::init(&path)

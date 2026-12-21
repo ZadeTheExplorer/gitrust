@@ -21,6 +21,7 @@ use gitrust_core::partial::{Reload, Selection};
 use gitrust_core::rebase::{Action as PlanAction, RebasePlan};
 use gitrust_core::scan::scan_for_repos;
 use gitrust_core::state::{AppState, NoRepoAction, RepoEntry, normalize};
+use gitrust_core::sync::{AutoFetch, SyncAction};
 use gitrust_core::worker::{Event, Job, Op, Worker};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -193,6 +194,10 @@ pub enum Action {
     Fetch,
     Pull,
     Push,
+    /// The main sync button: fetch, pull if behind, push if ahead.
+    Sync,
+    /// The ▾ next to it: fetch / pull / push on their own.
+    SyncMenu,
     OpenIdeRepo,
     OpenIdeSelected,
     /// Open the repository's page on GitHub / GitLab in the browser.
@@ -353,6 +358,10 @@ pub enum Modal {
         then: Confirmed,
     },
     Stashes,
+    /// Dropdown under the sync button's ▾; `x` is the ▾'s column.
+    SyncMenu {
+        x: u16,
+    },
     /// Squash / reorder / edit commits; state lives in `App::rewrite`.
     Rewrite,
     Help,
@@ -495,6 +504,9 @@ pub struct App {
     pub help_scroll: usize,
 
     pub busy: Option<Op>,
+    pub auto_fetch: AutoFetch,
+    /// Column of the sync button's ▾, for placing its dropdown.
+    pub sync_menu_x: u16,
     pub progress: Option<String>,
     pub status: Option<(String, bool, Instant)>,
     /// Set by `NoRepoInit`/clone so the repo opens once the worker is done.
@@ -611,6 +623,8 @@ impl App {
             hist_diff_hscroll: 0,
             help_scroll: 0,
             busy: None,
+            auto_fetch: AutoFetch::default(),
+            sync_menu_x: 0,
             progress: None,
             status: None,
             open_after_add: false,
@@ -1111,6 +1125,11 @@ impl App {
                             self.cmp_head =
                                 Some(snap.head_branch.clone().unwrap_or_else(|| "HEAD".into()));
                         }
+                        if let Some(repo) = self.repo.clone()
+                            && self.auto_fetch.on_snapshot(&repo, &snap)
+                        {
+                            self.worker.run(Job::AutoFetch { repo });
+                        }
                         self.snapshot = Some(snap);
                         self.snapshot_error = None;
                         let rows = self.file_rows().to_vec();
@@ -1209,9 +1228,27 @@ impl App {
                 self.snap_inflight = false;
                 self.refresh();
             }
+            Event::AutoFetched { repo, result } => {
+                self.auto_fetch.finished(&repo);
+                if self.repo.as_ref() == Some(&repo) {
+                    match result {
+                        Ok(_) => {
+                            self.snap_inflight = false;
+                            self.refresh();
+                        }
+                        Err(e) => self.notify(format!("Auto fetch failed: {e}"), false),
+                    }
+                }
+            }
             Event::OpDone { op, result } => {
                 self.busy = None;
                 self.progress = None;
+                if matches!(op, Op::Fetch | Op::Pull | Op::Sync)
+                    && result.is_ok()
+                    && let Some(repo) = self.repo.clone()
+                {
+                    self.auto_fetch.fetched_now(&repo);
+                }
                 match result {
                     Ok(msg) => {
                         if op == Op::Commit {
@@ -1894,16 +1931,38 @@ impl App {
                 self.refresh();
                 self.notify("Refreshed", false);
             }
-            Action::Fetch | Action::Pull | Action::Push => {
+            Action::Fetch | Action::Pull | Action::Push | Action::Sync => {
                 let Some(repo) = self.repo.clone() else {
                     return;
                 };
-                let (op, job) = match action {
-                    Action::Fetch => (Op::Fetch, Job::Fetch { repo }),
-                    Action::Pull => (Op::Pull, Job::Pull { repo }),
-                    _ => (Op::Push, Job::Push { repo }),
+                let op = match action {
+                    Action::Fetch => Op::Fetch,
+                    Action::Pull => Op::Pull,
+                    Action::Push => Op::Push,
+                    // Whatever the button says right now.
+                    _ => match self.snapshot.as_ref().map(SyncAction::for_snapshot) {
+                        Some(a) => match a.op() {
+                            Some(op) => op,
+                            None => return self.notify(a.caption(), true),
+                        },
+                        None => return,
+                    },
+                };
+                let job = match op {
+                    Op::Fetch => Job::Fetch { repo },
+                    Op::Pull => Job::Pull { repo },
+                    Op::Push => Job::Push { repo },
+                    _ => Job::Sync { repo },
                 };
                 self.run_op(op, job);
+            }
+            Action::SyncMenu => {
+                if self.snapshot.as_ref().is_some_and(|s| s.has_remote) {
+                    self.modal_sel = Sel::default();
+                    self.modal = Some(Modal::SyncMenu {
+                        x: self.sync_menu_x,
+                    });
+                }
             }
             Action::OpenIdeRepo => {
                 let target = match self.screen {
@@ -2650,8 +2709,47 @@ impl App {
                 self.modal = Some(Modal::Rewrite);
                 self.do_action(Action::RewriteApply);
             }
+            Modal::SyncMenu { .. } => {
+                self.modal = None;
+                let items = self.sync_menu_items();
+                if let Some((_, action, true)) = items.get(self.modal_sel.selected).cloned() {
+                    self.do_action(action);
+                }
+            }
             Modal::Settings { .. } | Modal::Help => self.modal = None,
         }
+    }
+
+    /// Rows of the sync dropdown: label, action, enabled.
+    pub fn sync_menu_items(&self) -> Vec<(String, Action, bool)> {
+        let Some(s) = &self.snapshot else {
+            return Vec::new();
+        };
+        let tracked = s.upstream.is_some();
+        let count = |word: &str, arrow: char, n: usize| {
+            if n > 0 {
+                format!("{word} {arrow}{n}")
+            } else {
+                word.to_string()
+            }
+        };
+        let mut items = vec![
+            ("Fetch".to_string(), Action::Fetch, true),
+            (count("Pull", '↓', s.behind), Action::Pull, tracked),
+            (
+                if tracked {
+                    count("Push", '↑', s.ahead)
+                } else {
+                    "Publish branch".into()
+                },
+                Action::Push,
+                s.head_branch.is_some(),
+            ),
+        ];
+        if tracked {
+            items.push(("Sync (pull, then push)".into(), Action::Sync, true));
+        }
+        items
     }
 
     // ---------------------------------------------------------------- keys
@@ -2691,6 +2789,7 @@ impl App {
             Some(Modal::Remote { .. }) => self.filtered_remote().len(),
             Some(Modal::BranchPicker { .. }) => self.filtered_branches().len(),
             Some(Modal::Stashes) => self.stashes().len(),
+            Some(Modal::SyncMenu { .. }) => self.sync_menu_items().len(),
             Some(Modal::Rewrite) => self.rewrite.plan.as_ref().map_or(0, |p| p.items.len()),
             _ => 0,
         }
@@ -2880,6 +2979,8 @@ impl App {
             KeyCode::Char('f') => return self.do_action(Action::Fetch),
             KeyCode::Char('p') => return self.do_action(Action::Pull),
             KeyCode::Char('P') => return self.do_action(Action::Push),
+            KeyCode::Char('y') => return self.do_action(Action::Sync),
+            KeyCode::Char('Y') => return self.do_action(Action::SyncMenu),
             KeyCode::Char('b') | KeyCode::Esc => return self.do_action(Action::GoRepos),
             KeyCode::Char('u') => return self.do_action(Action::Undo),
             KeyCode::Char('S') => return self.do_action(Action::Stash),

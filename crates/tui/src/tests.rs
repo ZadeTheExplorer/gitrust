@@ -1675,3 +1675,57 @@ fn header_names_switch_repo_and_open_branches() {
     key(&mut h, KeyCode::Enter);
     assert_eq!(h.app.repo.as_deref(), Some(alpha.as_path()));
 }
+
+/// Switching repos back and forth leaves uncommitted work alone in both.
+#[test]
+fn switching_repos_keeps_uncommitted_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = AppState::default();
+    let mut roots = Vec::new();
+    for name in ["alpha", "beta"] {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let root = gitrust_core::state::normalize(&repo(&dir));
+        // One staged edit, a further unstaged edit, a new file.
+        fs::write(root.join("a.txt"), format!("{name} staged\n")).unwrap();
+        let r = git2::Repository::open(&root).unwrap();
+        let mut index = r.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        fs::write(root.join("a.txt"), format!("{name} edited\n")).unwrap();
+        fs::write(root.join("new.txt"), format!("{name} new\n")).unwrap();
+        state.add_repo(&root);
+        roots.push(root);
+    }
+    let work = |root: &Path| {
+        let r = git2::Repository::open(root).unwrap();
+        let staged = r.index().unwrap().get_path(Path::new("a.txt"), 0).unwrap();
+        (
+            fs::read(root.join("a.txt")).unwrap(),
+            fs::read(root.join("new.txt")).unwrap(),
+            staged.id,
+            r.head().unwrap().target(),
+        )
+    };
+    let before: Vec<_> = roots.iter().map(|r| work(r)).collect();
+
+    let mut h = Harness::new(state);
+    h.app.open_repo(roots[0].clone());
+    for target in [&roots[1], &roots[0], &roots[1], &roots[0]] {
+        h.wait("snapshot", |a| a.snapshot.is_some());
+        h.click(|a| *a == Action::RepoMenu);
+        let i = match &h.app.modal {
+            Some(Modal::RepoMenu { repos }) => {
+                repos.iter().position(|r| r.path == *target).unwrap()
+            }
+            m => panic!("no repo menu: {m:?}"),
+        };
+        h.click(|a| *a == Action::Activate(ListId::Modal, i));
+        assert_eq!(h.app.repo.as_ref(), Some(target));
+    }
+    h.wait("changes listed again", |a| {
+        a.snapshot.as_ref().is_some_and(|s| s.changes.len() == 2)
+    });
+    let after: Vec<_> = roots.iter().map(|r| work(r)).collect();
+    assert_eq!(before, after);
+}

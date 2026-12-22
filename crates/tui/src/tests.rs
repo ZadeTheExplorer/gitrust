@@ -1583,3 +1583,95 @@ fn auto_fetch_on_open_and_one_sync_button() {
             .is_some_and(|(m, err, _)| !err && m.contains("Fetched"))
     );
 }
+
+#[test]
+fn header_names_switch_repo_and_open_branches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for name in ["alpha", "beta"] {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        paths.push(gitrust_core::state::normalize(&repo(&dir)));
+    }
+    let (alpha, beta) = (paths[0].clone(), paths[1].clone());
+    let gone = tmp.path().join("gone");
+    let mut state = AppState::default();
+    for p in [&alpha, &beta, &gone] {
+        state.add_repo(p);
+    }
+    let mut h = Harness::new(state);
+    h.term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let dump = std::env::var("GITRUST_DUMP_DIR").ok().map(PathBuf::from);
+    let shot = |h: &mut Harness, name: &str| {
+        h.draw();
+        if let Some(dir) = &dump {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join(format!("{name}.html")),
+                to_html(h.term.backend().buffer()),
+            )
+            .unwrap();
+        }
+    };
+    h.app.open_repo(alpha.clone());
+    h.wait("snapshot", |a| a.snapshot.is_some());
+
+    // The branch name itself (header row, not the tab) opens Branches.
+    let branch = h.app.snapshot.as_ref().unwrap().head_desc.clone();
+    let top = h.screen().lines().next().unwrap().to_string();
+    assert!(top.contains("alpha ▾"), "{top}");
+    let at = top[..top.find(&branch).unwrap()].chars().count() as u16;
+    let left = MouseEventKind::Down(MouseButton::Left);
+    mouse(&mut h, left, at, 0, KeyModifiers::NONE);
+    assert_eq!(h.app.tab, Tab::Branches);
+    shot(&mut h, "tui-branch-name");
+
+    // The repo name drops the list down; picking the current repo keeps
+    // the draft message, clicking outside closes.
+    let row = |h: &Harness, p: &Path| match &h.app.modal {
+        Some(Modal::RepoMenu { repos }) => repos.iter().position(|r| r.path == p).unwrap(),
+        m => panic!("no repo menu: {m:?}"),
+    };
+    h.app.commit_msg.insert_str("draft");
+    mouse(&mut h, left, 2, 0, KeyModifiers::NONE);
+    shot(&mut h, "tui-repo-menu");
+    let i = row(&h, &alpha);
+    h.click(|a| *a == Action::Activate(ListId::Modal, i));
+    assert!(h.app.modal.is_none());
+    assert_eq!(h.app.commit_msg.value, "draft");
+    h.click(|a| *a == Action::RepoMenu);
+    h.draw();
+    mouse(&mut h, left, 110, 25, KeyModifiers::NONE);
+    assert!(h.app.modal.is_none());
+
+    // A deleted repo says so and leaves the current one open.
+    h.click(|a| *a == Action::RepoMenu);
+    let i = row(&h, &gone);
+    h.click(|a| *a == Action::Activate(ListId::Modal, i));
+    assert_eq!(h.app.repo.as_deref(), Some(alpha.as_path()));
+    assert!(h.app.status.as_ref().is_some_and(|(_, err, _)| *err));
+
+    // One click on another repo switches to it.
+    h.click(|a| *a == Action::RepoMenu);
+    let i = row(&h, &beta);
+    h.click(|a| *a == Action::Activate(ListId::Modal, i));
+    assert_eq!(h.app.repo.as_deref(), Some(beta.as_path()));
+    h.wait("beta", |a| a.snapshot.is_some());
+    assert!(h.screen().lines().next().unwrap().contains("beta ▾"));
+
+    // More repos than rows: the wheel scrolls the menu. Keys work too.
+    for i in 0..60 {
+        h.app.state.add_repo(&tmp.path().join(format!("r{i:02}")));
+    }
+    // Both were opened within the same second; make the order certain.
+    let entry = h.app.state.repos.iter_mut().find(|r| r.path == beta);
+    entry.unwrap().last_opened += 60;
+    key(&mut h, KeyCode::Char('o'));
+    h.draw();
+    mouse(&mut h, MouseEventKind::ScrollDown, 5, 5, KeyModifiers::NONE);
+    h.draw();
+    assert!(h.app.modal_sel.offset > 0);
+    key(&mut h, KeyCode::Down);
+    key(&mut h, KeyCode::Enter);
+    assert_eq!(h.app.repo.as_deref(), Some(alpha.as_path()));
+}

@@ -198,6 +198,8 @@ pub enum Action {
     Sync,
     /// The ▾ next to it: fetch / pull / push on their own.
     SyncMenu,
+    /// The repo name in the header: dropdown of known repositories.
+    RepoMenu,
     OpenIdeRepo,
     OpenIdeSelected,
     /// Open the repository's page on GitHub / GitLab in the browser.
@@ -361,6 +363,11 @@ pub enum Modal {
     /// Dropdown under the sync button's ▾; `x` is the ▾'s column.
     SyncMenu {
         x: u16,
+    },
+    /// Dropdown under the repo name. Holds its own copy of the list so rows
+    /// can't shift under the pointer while a folder import adds repos.
+    RepoMenu {
+        repos: Vec<RepoEntry>,
     },
     /// Squash / reorder / edit commits; state lives in `App::rewrite`.
     Rewrite,
@@ -736,6 +743,15 @@ impl App {
         self.amend = false;
         self.snap_inflight = false;
         self.refresh_snapshot();
+    }
+
+    /// Opens a repo from the known list, which may have moved or been deleted.
+    fn open_known_repo(&mut self, path: PathBuf) {
+        if path.exists() {
+            self.open_repo(path);
+        } else {
+            self.notify(format!("{} no longer exists", display_path(&path)), true);
+        }
     }
 
     fn refresh_snapshot(&mut self) {
@@ -1964,6 +1980,15 @@ impl App {
                     });
                 }
             }
+            Action::RepoMenu => {
+                let repos = self.state.sorted_repos();
+                let current = repos
+                    .iter()
+                    .position(|r| self.repo.as_deref() == Some(r.path.as_path()));
+                self.modal_sel = Sel::default();
+                self.modal_sel.set(current.unwrap_or(0));
+                self.modal = Some(Modal::RepoMenu { repos });
+            }
             Action::OpenIdeRepo => {
                 let target = match self.screen {
                     Screen::Repo => self.repo.clone(),
@@ -2263,11 +2288,7 @@ impl App {
 
             Action::OpenSelectedRepo => {
                 if let Some(r) = self.selected_repo() {
-                    if r.path.exists() {
-                        self.open_repo(r.path);
-                    } else {
-                        self.notify(format!("{} no longer exists", display_path(&r.path)), true);
-                    }
+                    self.open_known_repo(r.path);
                 }
             }
             Action::AddRepo => {
@@ -2716,6 +2737,16 @@ impl App {
                     self.do_action(action);
                 }
             }
+            Modal::RepoMenu { repos } => {
+                self.modal = None;
+                // Reopening the current repo would drop its picks and draft
+                // message, so that row only closes the menu.
+                if let Some(r) = repos.into_iter().nth(self.modal_sel.selected)
+                    && self.repo.as_deref() != Some(r.path.as_path())
+                {
+                    self.open_known_repo(r.path);
+                }
+            }
             Modal::Settings { .. } | Modal::Help => self.modal = None,
         }
     }
@@ -2790,6 +2821,7 @@ impl App {
             Some(Modal::BranchPicker { .. }) => self.filtered_branches().len(),
             Some(Modal::Stashes) => self.stashes().len(),
             Some(Modal::SyncMenu { .. }) => self.sync_menu_items().len(),
+            Some(Modal::RepoMenu { repos }) => repos.len(),
             Some(Modal::Rewrite) => self.rewrite.plan.as_ref().map_or(0, |p| p.items.len()),
             _ => 0,
         }
@@ -2981,6 +3013,7 @@ impl App {
             KeyCode::Char('P') => return self.do_action(Action::Push),
             KeyCode::Char('y') => return self.do_action(Action::Sync),
             KeyCode::Char('Y') => return self.do_action(Action::SyncMenu),
+            KeyCode::Char('o') => return self.do_action(Action::RepoMenu),
             KeyCode::Char('b') | KeyCode::Esc => return self.do_action(Action::GoRepos),
             KeyCode::Char('u') => return self.do_action(Action::Undo),
             KeyCode::Char('S') => return self.do_action(Action::Stash),

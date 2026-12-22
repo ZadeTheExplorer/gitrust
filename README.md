@@ -112,6 +112,7 @@ gitrust-tui --repos    # start in the repository browser
 **Everything is clickable**: buttons, tabs, list rows, checkboxes. The wheel scrolls lists and diffs, double-click opens/checks out, and every action also has a key (`?` shows them).
 
 - **Open from any folder.** Inside a repo (or any subfolder) it opens that repo. Elsewhere it asks: open your last repo, go to the repo browser, or `git init` here. Tick "Remember my choice" to skip the question next time (change it in Settings).
+- **Header names are links.** Click the repo name (or press `o`) for a dropdown of your repos and click one to switch to it. Click the branch name to go to the Branches tab.
 - **Repo browser**: your repos, most recently opened first, with a filter. Add an existing repo, **import a whole folder** (finds every repo up to 4 levels deep), **clone by URL** (GitHub, GitLab, anything), or **clone from account** from a filterable list of your GitHub or GitLab repos (HTTPS or SSH, Shift+Tab switches account). Sign in from Settings.
 - **Changes**: tick which files go into the commit, see the diff, write a summary, commit. To commit only some lines, press `→` (or click a line) to move into the diff, then `space` toggles the line under the cursor, `a` the whole hunk, `[` `]` jump between hunks. Clicking a `[x]` box in the diff does the same.
 - **Branches**: check out (double-click), create, or "Compare with current".

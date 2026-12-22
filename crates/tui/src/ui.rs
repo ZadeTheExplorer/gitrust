@@ -12,13 +12,13 @@ use gitrust_core::git_ops::{ChangeKind, FileDiff, LineKind};
 use gitrust_core::ide;
 use gitrust_core::partial::{Check, Selection};
 use gitrust_core::rebase::Action as PlanAction;
-use gitrust_core::state::{NoRepoAction, default_path};
+use gitrust_core::state::{NoRepoAction, RepoEntry, default_path};
 use gitrust_core::sync::SyncAction;
 use gitrust_core::text::{ago, plural, split_path};
 use gitrust_core::worker::Op;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
@@ -879,11 +879,32 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut spans = vec![Span::raw(" "), Span::styled(name, theme::title())];
+    // The names are links: repo → dropdown of repos, branch → Branches tab.
+    let link = |cx: &mut Cx, x: u16, text: String, action: Action| {
+        let span = Span::styled(text, theme::title());
+        let r = Rect::new(x, header.y, span.width() as u16, 1).intersection(header);
+        let hov = cx.hovered(r);
+        cx.hit(r, action);
+        if hov {
+            span.bg(theme::SURFACE_HI).underlined()
+        } else {
+            span
+        }
+    };
+    let width = |spans: &[Span]| spans.iter().map(|s| s.width() as u16).sum::<u16>();
+    let mut spans = vec![Span::raw(" ")];
+    let x = header.x + width(&spans);
+    spans.push(link(cx, x, format!("{} ▾", clean(&name)), Action::RepoMenu));
     let (mut has_remote, mut has_web) = (false, false);
     if let Some(s) = &app.snapshot {
         spans.push(Span::styled(" / ", theme::dim()));
-        spans.push(Span::styled(clean(&s.head_desc), theme::title()));
+        let x = header.x + width(&spans);
+        spans.push(link(
+            cx,
+            x,
+            clean(&s.head_desc),
+            Action::SetTab(Tab::Branches),
+        ));
         if s.upstream.is_some() {
             spans.push(Span::styled(
                 format!(" ↑{} ↓{}", s.ahead, s.behind),
@@ -902,7 +923,7 @@ fn draw_repo(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
     if app.repo.is_some() && app.auto_fetch.running() == app.repo.as_deref() {
         spans.push(Span::styled("  checking remote…", theme::dim()));
     }
-    let left_w: u16 = spans.iter().map(|s| s.content.chars().count() as u16).sum();
+    let left_w = width(&spans);
     f.render_widget(Paragraph::new(Line::from(spans)), header);
     // One sync button (fetch → pull → push as needed) plus ▾ for the
     // single steps.
@@ -3049,6 +3070,49 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                 }
             }
         }
+        Modal::RepoMenu { repos } => {
+            // Click anywhere outside closes it.
+            cx.hit(area, Action::ModalCancel);
+            let widest = |f: &dyn Fn(&RepoEntry) -> usize| repos.iter().map(f).max().unwrap_or(0);
+            let name_w = widest(&|r| r.name().chars().count()).clamp(8, 32);
+            let path_w = widest(&|r| display_path(&r.path).chars().count());
+            // Borders, marker, gap and a scrollbar column around the text.
+            let w = ((name_w + path_w + 7) as u16).min(area.width.saturating_sub(2));
+            // Leave the status line visible.
+            let h = (repos.len() as u16 + 2).min(area.height.saturating_sub(2));
+            let b = Rect::new(area.x, area.y + 1, w, h).intersection(area);
+            f.render_widget(Clear, b);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme::FOCUS))
+                .style(Style::default().bg(theme::PANEL).fg(theme::TEXT));
+            let inner = block.inner(b);
+            f.render_widget(block, b);
+            let path_w = (inner.width as usize).saturating_sub(name_w + 5);
+            let rows = repos
+                .iter()
+                .map(|r| {
+                    let current = app.repo.as_deref() == Some(r.path.as_path());
+                    Line::from(vec![
+                        Span::styled(if current { "● " } else { "  " }, theme::title()),
+                        Span::raw(format!(
+                            "{:<name_w$}  ",
+                            truncate(&clean(&r.name()), name_w)
+                        )),
+                        Span::styled(
+                            truncate(&clean(&display_path(&r.path)), path_w),
+                            theme::dim(),
+                        ),
+                    ])
+                })
+                .collect();
+            let drawn = list(f, cx, inner, rows, &mut app.modal_sel, ListId::Modal, true);
+            // One click opens, like any dropdown.
+            for (r, i) in drawn {
+                cx.hit(r, Action::Activate(ListId::Modal, i));
+            }
+        }
         Modal::Rewrite => draw_rewrite(f, cx, area, app),
         Modal::Help => {
             let b = centered(area, 80, 40);
@@ -3127,6 +3191,7 @@ fn draw_modal(f: &mut Frame, cx: &mut Cx, area: Rect, app: &mut App) {
                     "s  v  B  H",
                     "Compare: swap, files/commits, pick base, pick compare",
                 ),
+                k("o", "switch repository (or click its name, top left)"),
                 k("b  Esc", "repository browser"),
                 k(
                     "a s c g d /",
